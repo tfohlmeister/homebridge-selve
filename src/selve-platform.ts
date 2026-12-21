@@ -89,15 +89,8 @@ export class SelvePlatform implements DynamicPlatformPlugin {
         this.log.error(`Selve is inactive: ${label} has a duplicate name. Names must be unique; cached accessories are retained.`);
         return;
       }
-      if (validDevice && devices.has(shutter.device)) {
-        this.log.error(`Selve is inactive: ${label} has duplicate device ID ${shutter.device}. Device IDs must be unique; cached accessories are retained.`);
-        return;
-      }
       if (validName) {
         names.add(shutter.name);
-      }
-      if (validDevice) {
-        devices.add(shutter.device);
       }
       if (!validName || !validDevice) {
         hasInvalidEntries = true;
@@ -105,6 +98,12 @@ export class SelvePlatform implements DynamicPlatformPlugin {
         this.log.error(`Skipping ${label}: ${reason}. Valid shutters will run; cached accessories will not be removed until settings are corrected.`);
         continue;
       }
+
+      if (devices.has(shutter.device)) {
+        hasInvalidEntries = true;
+        this.log.warn(`${label} shares device ID ${shutter.device} with another shutter. Both tiles control the same motor. Cached accessories are retained until device IDs are unique.`);
+      }
+      devices.add(shutter.device);
 
       const normalized = {...shutter};
       for (const option of ['showIntermediate1', 'showIntermediate2', 'showStop'] as const) {
@@ -135,8 +134,7 @@ export class SelvePlatform implements DynamicPlatformPlugin {
         this.accessories.set(uuid, accessory);
       }
     }
-    // An invalid entry may refer to a cached shutter whose identity we cannot
-    // recover. Only prune against a fully valid configuration snapshot.
+    // Missing or repeated IDs may be configuration mistakes. Keep the cache until corrected.
     const removed = hasInvalidEntries ? [] : [...this.accessories.values()].filter(accessory => !configured.has(accessory.UUID));
     if (removed.length > 0) {
       this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, removed);

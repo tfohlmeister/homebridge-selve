@@ -112,8 +112,8 @@ test('an explicit empty array removes cached shutters without opening USB', t =>
 });
 
 const invalidConfigs = [null, {}, {usbPort: 3, shutters: []}, {usbPort: ' ', shutters: []}, {usbPort: '/dev/mock'},
-  {...config, shutters: {}}, ...[{name: 'Bedroom', device: 1}, {name: 'Duplicate', device: 0},
-    {name: 'Bedroom', device: '1'}, {device: 0}].map(shutter => ({...config, shutters: [...config.shutters, shutter]}))];
+  {...config, shutters: {}}, ...[{name: 'Bedroom', device: 1}, {name: 'Bedroom', device: 0},
+    {name: 'Bedroom', device: '1'}].map(shutter => ({...config, shutters: [...config.shutters, shutter]}))];
 for (const [index, settings] of invalidConfigs.entries()) {
   test(`invalid configuration ${index} retains cached accessories, rejects control, and never touches USB`, async t => {
     const first = setup(t); first.launch();
@@ -134,6 +134,32 @@ for (const [index, settings] of invalidConfigs.entries()) {
     await assert.rejects(stop.handleSetRequest(true));
   });
 }
+
+test('two tiles for one motor share status and send one command per action without disabling other motors', async t => {
+  const first = setup(t, {...config, shutters: [...config.shutters, {name: 'Alias', device: 0}, {name: 'Old', device: 1}]});
+  first.launch();
+  const cached = first.calls.registered.map(restore);
+  first.api.emit('shutdown');
+  const next = setup(t, {...config, shutters: [...config.shutters, {name: 'Alias', device: 0}, {name: 'Office', device: 2}]}, cached);
+  next.launch();
+  assert.deepEqual(next.calls.updated.map(a => a.displayName), ['Bedroom', 'Alias']);
+  assert.deepEqual(next.calls.registered.map(a => a.displayName), ['Office']);
+  assert.deepEqual(next.calls.removed, []);
+  assert.match(next.calls.warnings[0], /Alias.*device ID 0/);
+  const [usb] = next.calls.usb;
+  const {Service, Characteristic} = next.api.hap;
+  const tiles = [...next.calls.updated, ...next.calls.registered].map(a => a.getService(Service.WindowCovering));
+  const moves = [];
+  usb.sendMovePosition = async (device, position) => { moves.push([device, position]); };
+  for (const [device, position] of [[0, 47], [2, 80]]) {
+    usb.eventEmitter.emit(String(device), {CurrentPosition: position, PositionState: 2, ObstructionDetected: false});
+  }
+  assert.deepEqual(await Promise.all(tiles.map(tile => tile.getCharacteristic(Characteristic.CurrentPosition).handleGetRequest())), [47, 47, 80]);
+  for (const [i, tile] of tiles.entries()) {
+    await tile.getCharacteristic(Characteristic.TargetPosition).handleSetRequest(50 + i);
+  }
+  assert.deepEqual(moves, [[0, 50], [0, 51], [2, 52]]);
+});
 
 test('catches initialization failures, retains the cache, and stops USB recovery', async t => {
   const first = setup(t); first.launch();
@@ -171,7 +197,7 @@ test('a repeated launch event does not duplicate USB requests or accessories', t
   assert.equal(next.calls.registered.length, 1);
 });
 
-const invalidShutters = [null, {}, {name: ' ', device: 1}, {name: 'Bad', device: '1'},
+const invalidShutters = [null, {}, {device: 0}, {name: ' ', device: 1}, {name: 'Bad', device: '1'},
   {name: 'Bad', device: NaN}, {name: 'Bad', device: -1}, {name: 'Bad', device: 64}, {name: 'Bad', device: 0.5}];
 for (const [index, invalidShutter] of invalidShutters.entries()) {
   test(`malformed shutter ${index} leaves valid shutters working and retains every cached accessory`, async t => {
