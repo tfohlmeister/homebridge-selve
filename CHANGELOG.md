@@ -1,4 +1,4 @@
-#### 4.0.1 (Unreleased)
+#### 4.0.1 (2026-12-22)
 
 * Declare HomeKit (HAP) support and link to the plugin homepage in Homebridge.
 * Fix the settings schema so Homebridge can validate the existing required fields. No configuration changes are needed.
