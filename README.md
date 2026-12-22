@@ -8,6 +8,13 @@ Version 3 supports Homebridge `^1.8.0 || ^2.0.0` and Node.js `^22.12.0 || ^24.0.
 
 When upgrading, back up your Homebridge configuration and keep the existing shutter names and device IDs to preserve your HomeKit setup.
 
+**Upcoming 4.0.0 breaking change:** the dynamic platform supports one Selve
+platform per Homebridge process. Before upgrading a multi-gateway setup, put
+each gateway in a separate [child bridge](https://github.com/homebridge/homebridge/wiki/Child-Bridges)
+or Homebridge instance. Otherwise, only the first gateway loads. Moving shutters
+to another bridge requires re-pairing and may require rebuilding scenes and
+automations. Back up Homebridge first.
+
 ## Maintenance
 The 2023 deprecation notice has been lifted and the project is open for contributions again. I moved my own setup to [Home Assistant](https://home-assistant.io) and no longer run the plugin day to day, so maintenance is handed over to contributors who do. Issues and pull requests are welcome.
 
@@ -17,6 +24,10 @@ The 2023 deprecation notice has been lifted and the project is open for contribu
 2. Once paired, use [Homebridge Config UI X](https://github.com/oznu/homebridge-config-ui-x) to setup your config and skip the following steps.
 3. Manual setup: Update your `config.json` and add "Selve" as a new platform. Make sure you set the `usbPort` to the corresponding path of the usb dongle on your system (typically something like `/dev/ttyUSB0` on Linux machines). Also make sure the system user running homebridge has read and write access to this device.
 4. Add as many `shutters` to the config as you have. Each shutter has a `name`, a `device` (the same ActorID (0-63) that was used in the tools app during pairing), and optional parameters to show virtual buttons for intermediate positions.
+
+Config UI X omits `shutters` when you delete the last shutter. In a Selve block with
+a valid `name` and `usbPort`, omitting `shutters` or setting it to `[]` removes all cached
+Selve shutters on restart. Keep the list when editing `config.json` by hand.
 
 **Example config.json:**
 
