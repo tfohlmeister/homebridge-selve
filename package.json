@@ -1,17 +1,19 @@
 {
   "name": "homebridge-selve",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "description": "Selve Remote Shutter Support for Homebridge: https://github.com/homebridge/homebridge",
   "type": "module",
   "license": "MIT",
   "keywords": [
     "homebridge-plugin",
+    "supports-hap",
     "selve",
     "shutter",
     "rollershutter",
     "homebridge"
   ],
   "author": "Thorben Fohlmeister <thorben@fohlmeister.com>",
+  "homepage": "https://github.com/tfohlmeister/homebridge-selve#readme",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/tfohlmeister/homebridge-selve.git"
@@ -43,6 +45,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.1",
+    "ajv": "^8.20.0",
     "eslint": "^10.10.0",
     "homebridge": "^2.4.0",
     "nodemon": "^3.1.14",
