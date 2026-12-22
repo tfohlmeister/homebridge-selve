@@ -135,8 +135,27 @@ test('an explicit empty array removes cached shutters without opening USB', t =>
   assert.deepEqual(second.calls.requested, []);
 });
 
+for (const platform of ['selve', 'homebridge-selve.selve']) {
+  test(`deleting the last shutter in Config UI X removes its cached accessory on restart (${platform})`, t => {
+    const saved = {platform, name: 'Selve', usbPort: '/dev/mock'};
+    const first = setup(t, {...saved, shutters: config.shutters});
+    first.launch();
+    const cached = restore(first.calls.registered[0]);
+    first.api.emit('shutdown');
+
+    const next = setup(t, saved, [cached]);
+    next.launch();
+    assert.equal(next.calls.removed.length, 1);
+    assert.equal(next.calls.removed[0], cached);
+    assert.deepEqual(next.calls.registered, []);
+    assert.deepEqual(next.calls.requested, []);
+  });
+}
+
 const invalidConfigs = [null, {}, {usbPort: 3, shutters: []}, {usbPort: ' ', shutters: []}, {usbPort: '/dev/mock'},
-  {...config, shutters: {}}];
+  {...config, shutters: {}}, {...config, name: 'Selve', shutters: null},
+  {platform: 'selve', usbPort: '/dev/mock'}, {platform: 'selve', name: 'Selve', usbPort: ' '},
+  {name: 'Selve', usbPort: '/dev/mock'}, {platform: 'selve', name: ' ', usbPort: '/dev/mock'}];
 for (const [index, settings] of invalidConfigs.entries()) {
   test(`invalid configuration ${index} retains cached accessories, rejects control, and never touches USB`, async t => {
     const first = setup(t); first.launch();

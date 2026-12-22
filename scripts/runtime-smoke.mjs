@@ -138,6 +138,11 @@ try {
   await run('Corrected configuration resumes cache reconciliation', process.cwd(), [platform], /ENOENT|No such file/i);
   assert.equal(cached(storage).length, 1);
   assert.equal(cached(storage)[0].UUID, firstCache[0].UUID);
+  const {platform: alias, name, usbPort} = platform;
+  await run('Last shutter deleted in Config UI X', process.cwd(), [{platform: alias, name, usbPort}], /Finished initializing 0 shutter/);
+  assert.deepEqual(cached(storage), []);
+  await run('Re-add shutter after deletion', process.cwd(), [platform], /Finished initializing 1 shutter/);
+  assert.equal(cached(storage)[0].UUID, firstCache[0].UUID);
   await run('Explicit removal', process.cwd(), [{...platform, shutters: []}], /Finished initializing 0 shutter/);
   assert.deepEqual(cached(storage), []);
   await run('Installed without configuration', process.cwd(), [], /Registering platform/, join(directory, 'unconfigured'));

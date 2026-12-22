@@ -25,6 +25,10 @@ The 2023 deprecation notice has been lifted and the project is open for contribu
 3. Manual setup: Update your `config.json` and add "Selve" as a new platform. Make sure you set the `usbPort` to the corresponding path of the usb dongle on your system (typically something like `/dev/ttyUSB0` on Linux machines). Also make sure the system user running homebridge has read and write access to this device.
 4. Add as many `shutters` to the config as you have. Each shutter has a `name`, a `device` (the same ActorID (0-63) that was used in the tools app during pairing), and optional parameters to show virtual buttons for intermediate positions.
 
+Config UI X omits `shutters` when you delete the last shutter. In a Selve block with
+a valid `name` and `usbPort`, omitting `shutters` or setting it to `[]` removes all cached
+Selve shutters on restart. Keep the list when editing `config.json` by hand.
+
 **Example config.json:**
 
 ```JSON

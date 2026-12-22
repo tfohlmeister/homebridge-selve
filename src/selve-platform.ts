@@ -71,9 +71,13 @@ export class SelvePlatform implements DynamicPlatformPlugin {
       this.log.error('Selve on Node.js 26 requires Homebridge 2.3.0 or newer; upgrade Homebridge or use Node.js 24.');
       return;
     }
-    // Validate the whole snapshot before opening USB or removing any cached accessory.
-    // An explicitly empty array removes shutters; absent or malformed configuration does not.
-    if (typeof this.config?.usbPort !== 'string' || !this.config.usbPort.trim() || !Array.isArray(this.config.shutters)) {
+    // Config UI X omits empty arrays. Only infer deletion for a complete Selve form.
+    let entries = this.config?.shutters;
+    if (entries === undefined && typeof this.config?.name === 'string' && this.config.name.trim()
+      && (this.config.platform === PLATFORM_NAME || this.config.platform === `${PLUGIN_NAME}.${PLATFORM_NAME}`)) {
+      entries = [];
+    }
+    if (typeof this.config?.usbPort !== 'string' || !this.config.usbPort.trim() || !Array.isArray(entries)) {
       this.log.warn('Selve is inactive: configure usbPort and a shutters array. Cached accessories are retained.');
       return;
     }
@@ -81,7 +85,7 @@ export class SelvePlatform implements DynamicPlatformPlugin {
     const devices = new Set<number>();
     const shutters: SelveAcessoryConfig[] = [];
     let hasInvalidEntries = false;
-    for (const [index, shutter] of this.config.shutters.entries()) {
+    for (const [index, shutter] of entries.entries()) {
       const validName = typeof shutter?.name === 'string' && shutter.name.trim().length > 0;
       const validDevice = Number.isInteger(shutter?.device) && shutter.device >= 0 && shutter.device <= 63;
       const label = `shutters[${index}]${validName ? ` (${JSON.stringify(shutter.name)})` : ''}`;
