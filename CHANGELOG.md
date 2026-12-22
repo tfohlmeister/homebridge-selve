@@ -1,3 +1,8 @@
+#### 4.0.1 (Unreleased)
+
+* Declare HomeKit (HAP) support and link to the plugin homepage in Homebridge.
+* Fix the settings schema so Homebridge can validate the existing required fields. No configuration changes are needed.
+
 #### 4.0.0 (2026-12-22)
 
 * **Breaking:** migrate to a dynamic platform, with one Selve platform per Homebridge process. Existing multi-gateway setups must move gateways to separate child bridges or instances before upgrading; moving bridges requires re-pairing and may require rebuilding scenes and automations.

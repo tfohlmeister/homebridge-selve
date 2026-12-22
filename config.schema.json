@@ -5,37 +5,34 @@
   "headerDisplay": "*Important:* For this plugin to work, you'll need to first pair the Selve USB-RF module manually with all shutters!",
   "schema": {
     "type": "object",
+    "required": ["name", "usbPort"],
     "properties": {
       "name": {
         "title": "Platform Name",
         "type": "string",
-        "default": "Selve",
-        "required": true
+        "default": "Selve"
       },
       "usbPort": {
         "title": "USB Port",
         "description": "Device path to Selve USB-RF module (e.g. /dev/ttyUSB0)",
-        "type": "string",
-        "required": true
+        "type": "string"
       },
-
       "shutters": {
         "type": "array",
         "items": {
           "title": "Shutter Config",
           "type": "object",
+          "required": ["name", "device"],
           "properties": {
             "name": {
               "title": "Name",
               "description": "Name of the shutter or room (e.g. Livingroom)",
-              "type": "string",
-              "required": true
+              "type": "string"
             },
             "device": {
               "title": "Number",
               "description": "Device number set during pairing",
               "type": "integer",
-              "required": true,
               "default": 0,
               "minimum": 0,
               "maximum": 63
@@ -44,21 +41,18 @@
               "title": "Show position 1 button",
               "description": "Show a toggle button to allow moving to intermediate position 1",
               "type": "boolean",
-              "required": false,
               "default": false
             },
             "showIntermediate2": {
               "title": "Show position 2 button",
               "description": "Show a toggle button to allow moving to intermediate position 2",
               "type": "boolean",
-              "required": false,
               "default": false
             },
             "showStop": {
               "title": "Show stop button",
               "description": "Show a toggle button to stop the current movement",
               "type": "boolean",
-              "required": false,
               "default": false
             }
           }
