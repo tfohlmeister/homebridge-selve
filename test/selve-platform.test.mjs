@@ -102,6 +102,30 @@ test('adds/removes configured shutters and reconciles optional buttons after res
   assert.ok(cached[0].getServiceById(second.api.hap.Service.Switch, '1'));
 });
 
+test('renaming a shutter on a full bridge publishes its replacement on the first restart', t => {
+  const first = setup(t);
+  first.launch();
+  const cached = restore(first.calls.registered[0]);
+  first.api.emit('shutdown');
+  const next = setup(t, {...config, shutters: [{name: 'Renamed', device: 0}]}, [cached]);
+  const {Accessory, Bridge, uuid} = next.api.hap;
+  const bridge = new Bridge('Full bridge', uuid.generate('bridge'));
+  for (let i = 0; i < 148; i++) {
+    bridge.addBridgedAccessory(new Accessory(`Other ${i}`, uuid.generate(`other:${i}`)));
+  }
+  bridge.addBridgedAccessory(cached._associatedHAPAccessory);
+  next.api.unregisterPlatformAccessories.mock.mockImplementation((plugin, platform, accessories) => {
+    bridge.removeBridgedAccessories(accessories.map(a => a._associatedHAPAccessory));
+  });
+  next.api.registerPlatformAccessories.mock.mockImplementation((plugin, platform, accessories) => {
+    bridge.addBridgedAccessories(accessories.map(a => a._associatedHAPAccessory));
+  });
+  next.launch();
+  assert.deepEqual(next.calls.errors, []);
+  assert.equal(bridge.bridgedAccessories.length, 149);
+  assert.equal(bridge.bridgedAccessories.at(-1).displayName, 'Renamed');
+});
+
 test('an explicit empty array removes cached shutters without opening USB', t => {
   const first = setup(t); first.launch();
   const cached = restore(first.calls.registered[0]);
@@ -112,8 +136,7 @@ test('an explicit empty array removes cached shutters without opening USB', t =>
 });
 
 const invalidConfigs = [null, {}, {usbPort: 3, shutters: []}, {usbPort: ' ', shutters: []}, {usbPort: '/dev/mock'},
-  {...config, shutters: {}}, ...[{name: 'Bedroom', device: 1}, {name: 'Bedroom', device: 0},
-    {name: 'Bedroom', device: '1'}].map(shutter => ({...config, shutters: [...config.shutters, shutter]}))];
+  {...config, shutters: {}}];
 for (const [index, settings] of invalidConfigs.entries()) {
   test(`invalid configuration ${index} retains cached accessories, rejects control, and never touches USB`, async t => {
     const first = setup(t); first.launch();
@@ -132,6 +155,32 @@ for (const [index, settings] of invalidConfigs.entries()) {
     }
     await assert.rejects(target.handleSetRequest(50));
     await assert.rejects(stop.handleSetRequest(true));
+  });
+}
+
+for (const [label, entries] of [
+  ['invalid first', [{name: 'Bedroom', device: '1'}, ...config.shutters]],
+  ['invalid last', [...config.shutters, {name: 'Bedroom', device: '1'}]],
+  ['different motors', [...config.shutters, {name: 'Bedroom', device: 1}]],
+  ['same motor', [...config.shutters, {name: 'Bedroom', device: 0}]],
+]) {
+  test(`repeated name (${label}) keeps the first valid motor, other shutters and cached identities`, async t => {
+    const first = setup(t, {...config, shutters: [...config.shutters, {name: 'Old', device: 3}]});
+    first.launch();
+    const cached = first.calls.registered.map(restore);
+    first.api.emit('shutdown');
+    const next = setup(t, {...config, shutters: [...entries, {name: 'Office', device: 2}]}, cached);
+    next.launch();
+    assert.deepEqual(next.calls.requested, [0, 2]);
+    assert.deepEqual(next.calls.updated, [cached[0]]);
+    assert.deepEqual(next.calls.registered.map(a => a.displayName), ['Office']);
+    assert.deepEqual(next.calls.removed, []);
+    assert.equal(next.calls.errors.length, 1);
+    assert.match(next.calls.errors[0], /Skipping shutters\[\d\].*Bedroom.*(duplicate name|device must)/);
+    const [usb] = next.calls.usb;
+    const stop = t.mock.method(usb, 'sendStop', async () => {});
+    await cached[0].getServiceById(next.api.hap.Service.Switch, '3').getCharacteristic(next.api.hap.Characteristic.On).handleSetRequest(true);
+    assert.deepEqual(stop.mock.calls.map(call => call.arguments), [[0]]);
   });
 }
 

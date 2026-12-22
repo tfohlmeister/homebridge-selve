@@ -39,7 +39,7 @@ export class SelvePlatform implements DynamicPlatformPlugin {
         for (const accessory of this.accessories.values()) {
           this.markUnavailable(accessory);
         }
-        this.log.error('Unable to initialize Selve; cached accessories retained:', String(error));
+        this.log.error('Unable to initialize Selve:', String(error));
       }
     });
   }
@@ -85,13 +85,6 @@ export class SelvePlatform implements DynamicPlatformPlugin {
       const validName = typeof shutter?.name === 'string' && shutter.name.trim().length > 0;
       const validDevice = Number.isInteger(shutter?.device) && shutter.device >= 0 && shutter.device <= 63;
       const label = `shutters[${index}]${validName ? ` (${JSON.stringify(shutter.name)})` : ''}`;
-      if (validName && names.has(shutter.name)) {
-        this.log.error(`Selve is inactive: ${label} has a duplicate name. Names must be unique; cached accessories are retained.`);
-        return;
-      }
-      if (validName) {
-        names.add(shutter.name);
-      }
       if (!validName || !validDevice) {
         hasInvalidEntries = true;
         const reason = !validName ? 'name must be a non-empty string' : 'device must be an integer from 0 to 63';
@@ -99,6 +92,13 @@ export class SelvePlatform implements DynamicPlatformPlugin {
         continue;
       }
 
+      // The legacy loader published only the first valid shutter for each name.
+      if (names.has(shutter.name)) {
+        hasInvalidEntries = true;
+        this.log.error(`Skipping ${label}: duplicate name. Keeping the first valid entry and retaining cached accessories.`);
+        continue;
+      }
+      names.add(shutter.name);
       if (devices.has(shutter.device)) {
         hasInvalidEntries = true;
         this.log.warn(`${label} shares device ID ${shutter.device} with another shutter. Both tiles control the same motor. Cached accessories are retained until device IDs are unique.`);
@@ -116,6 +116,7 @@ export class SelvePlatform implements DynamicPlatformPlugin {
     }
 
     const configured = new Set<string>();
+    const additions: PlatformAccessory[] = [];
     if (shutters.length > 0) {
       this.usbService = new USBRfService(this.log, this.config.usbPort);
     }
@@ -130,16 +131,21 @@ export class SelvePlatform implements DynamicPlatformPlugin {
       if (cached) {
         this.api.updatePlatformAccessories([accessory]);
       } else {
-        this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
-        this.accessories.set(uuid, accessory);
+        additions.push(accessory);
       }
     }
-    // Missing or repeated IDs may be configuration mistakes. Keep the cache until corrected.
+    // Free slots for replacements on a full bridge, but never prune against a partial configuration.
     const removed = hasInvalidEntries ? [] : [...this.accessories.values()].filter(accessory => !configured.has(accessory.UUID));
     if (removed.length > 0) {
       this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, removed);
       for (const accessory of removed) {
         this.accessories.delete(accessory.UUID);
+      }
+    }
+    if (additions.length > 0) {
+      this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, additions);
+      for (const accessory of additions) {
+        this.accessories.set(accessory.UUID, accessory);
       }
     }
     this.log.info(`Finished initializing ${configured.size} shutter(s)!`);

@@ -79,18 +79,37 @@ function cached(storage) {
   return JSON.parse(readFileSync(join(storage, 'accessories', 'cachedAccessories'), 'utf8'));
 }
 
+function assertRetainedIds(before, after) {
+  for (const [key, value] of Object.entries(before)) {
+    if (key !== '|nextAID' && !key.endsWith('|nextIID')) {
+      assert.equal(after[key], value, `Changed persisted ID ${key}`);
+    }
+  }
+}
+
+async function checkDuplicateUpgrade() {
+  const storage = join(directory, 'duplicate');
+  const shutters = [...platform.shutters, {name: 'Other Shutter', device: 5}];
+  const valid = {...platform, shutters};
+  await run('Legacy shutters before duplicate', legacy, [valid], /Initializing platform accessory 'Other Shutter'/, storage);
+  const before = identifiers(storage);
+  const duplicate = {...platform, shutters: [...shutters, {name: 'Test Shutter', device: 6}]};
+  await run('First upgrade with duplicate name', process.cwd(), [duplicate], /duplicate name/, storage);
+  assert.deepEqual(cached(storage).map(a => a.displayName).sort(), ['Other Shutter', 'Test Shutter']);
+  assertRetainedIds(before, identifiers(storage));
+  await run('Corrected duplicate name', process.cwd(), [valid], /Finished initializing 2 shutter/, storage);
+  assertRetainedIds(before, identifiers(storage));
+}
+
 try {
+  await checkDuplicateUpgrade();
   const storage = await run('Legacy static platform', legacy, [platform], /Initializing platform accessory 'Test Shutter'/);
   const before = identifiers(storage);
   // Compare every persisted ID, including services and characteristics, across the upgrade.
   assert.ok(Object.keys(before).length > 15, 'Legacy accessory and characteristic IDs were allocated');
   await run('Dynamic upgrade with missing USB', process.cwd(), [platform], /ENOENT|No such file/i);
   const after = identifiers(storage);
-  for (const [key, value] of Object.entries(before)) {
-    if (key !== '|nextAID' && !key.endsWith('|nextIID')) {
-      assert.equal(after[key], value, `Upgrade changed persisted ID ${key}`);
-    }
-  }
+  assertRetainedIds(before, after);
   const firstCache = cached(storage);
   assert.equal(firstCache.length, 1);
   assert.ok(firstCache[0].UUID);
