@@ -1,7 +1,9 @@
-#### 4.0.0 (Unreleased)
+#### 4.0.0 (2026-12-22)
 
 * **Breaking:** migrate to a dynamic platform, with one Selve platform per Homebridge process. Existing multi-gateway setups must move gateways to separate child bridges or instances before upgrading; moving bridges requires re-pairing and may require rebuilding scenes and automations.
-* Preserve accessory identities for unchanged single-gateway setups. Skip invalid shutter entries without disabling valid shutters or removing cached accessories.
+* Preserve accessory identities for unchanged single-gateway setups. Skip invalid shutter entries without disabling valid shutters or removing cached accessories. If a name repeats, the first valid entry is used.
+* Remove cached shutters that are no longer configured. This includes the last one: Config UI X omits `shutters` when it is deleted, so a complete Selve block without `shutters` removes all cached Selve shutters on restart. Keep the list when editing `config.json` by hand.
+* Report failed movement and button commands to HomeKit as communication errors.
 
 #### 3.0.0 (2026-09-21)
 

@@ -4,11 +4,11 @@
 
 Exposes up to 64 roller shutters using a Selve USB-RF module paired with Selve Commeo receivers.
 
-Version 3 supports Homebridge `^1.8.0 || ^2.0.0` and Node.js `^22.12.0 || ^24.0.0 || ^26.0.0`. Node.js 26 requires Homebridge 2.3 or newer. Older Node.js and Homebridge versions are no longer supported, and the plugin now uses ES modules.
+Version 4 supports Homebridge `^1.8.0 || ^2.0.0` and Node.js `^22.12.0 || ^24.0.0 || ^26.0.0`. Node.js 26 requires Homebridge 2.3 or newer. Older Node.js and Homebridge versions are no longer supported, and the plugin now uses ES modules.
 
 When upgrading, back up your Homebridge configuration and keep the existing shutter names and device IDs to preserve your HomeKit setup.
 
-**Upcoming 4.0.0 breaking change:** the dynamic platform supports one Selve
+**Breaking change in 4.0.0:** the dynamic platform supports one Selve
 platform per Homebridge process. Before upgrading a multi-gateway setup, put
 each gateway in a separate [child bridge](https://github.com/homebridge/homebridge/wiki/Child-Bridges)
 or Homebridge instance. Otherwise, only the first gateway loads. Moving shutters
