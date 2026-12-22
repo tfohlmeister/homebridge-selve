@@ -104,8 +104,7 @@ export class SelvePlatform implements DynamicPlatformPlugin {
       }
       names.add(shutter.name);
       if (devices.has(shutter.device)) {
-        hasInvalidEntries = true;
-        this.log.warn(`${label} shares device ID ${shutter.device} with another shutter. Both tiles control the same motor. Cached accessories are retained until device IDs are unique.`);
+        this.log.warn(`${label} shares device ID ${shutter.device} with another shutter. Both tiles control the same motor.`);
       }
       devices.add(shutter.device);
 

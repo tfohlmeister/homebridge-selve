@@ -212,7 +212,7 @@ test('two tiles for one motor share status and send one command per action witho
   next.launch();
   assert.deepEqual(next.calls.updated.map(a => a.displayName), ['Bedroom', 'Alias']);
   assert.deepEqual(next.calls.registered.map(a => a.displayName), ['Office']);
-  assert.deepEqual(next.calls.removed, []);
+  assert.deepEqual(next.calls.removed.map(a => a.displayName), ['Old']);
   assert.match(next.calls.warnings[0], /Alias.*device ID 0/);
   const [usb] = next.calls.usb;
   const {Service, Characteristic} = next.api.hap;
@@ -227,6 +227,20 @@ test('two tiles for one motor share status and send one command per action witho
     await tile.getCharacteristic(Characteristic.TargetPosition).handleSetRequest(50 + i);
   }
   assert.deepEqual(moves, [[0, 50], [0, 51], [2, 52]]);
+});
+
+test('a shared motor does not override cache protection for malformed entries', t => {
+  const first = setup(t, {...config, shutters: [...config.shutters, {name: 'Office', device: 2}]});
+  first.launch();
+  const cached = first.calls.registered.map(restore);
+  first.api.emit('shutdown');
+  const next = setup(t, {...config, shutters: [
+    {name: 'Office', device: '2'}, ...config.shutters, {name: 'Alias', device: 0},
+  ]}, cached);
+  next.launch();
+  assert.deepEqual(next.calls.removed, []);
+  assert.deepEqual(next.calls.updated, [cached[0]]);
+  assert.deepEqual(next.calls.registered.map(a => a.displayName), ['Alias']);
 });
 
 test('catches initialization failures, retains the cache, and stops USB recovery', async t => {

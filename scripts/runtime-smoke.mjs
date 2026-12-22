@@ -126,16 +126,13 @@ try {
   assert.ok(partialCache.some(accessory => accessory.UUID === firstCache[0].UUID), 'Malformed shutter keeps its cached identity');
   assert.ok(partialCache.find(accessory => accessory.displayName === 'Valid Shutter').services.some(service => service.subtype === '3'),
     'A legacy string flag still exposes the stop button');
-  await run('Shared motor keeps both tiles and defers removal', process.cwd(), [{...platform, shutters: [
+  await run('Shared motor keeps both tiles and removes unrelated stale shutters', process.cwd(), [{...platform, shutters: [
     ...platform.shutters, {name: 'Second Tile', device: 4},
   ]}], /(?=.*shares device ID 4)(?=.*Finished initializing 2 shutter)(?=.*(?:ENOENT|No such file))/s);
   const sharedCache = cached(storage);
-  assert.equal(sharedCache.length, 3);
-  assert.ok(sharedCache.some(accessory => accessory.displayName === 'Second Tile'));
-  for (const accessory of partialCache) {
-    assert.ok(sharedCache.some(entry => entry.UUID === accessory.UUID));
-  }
-  await run('Corrected configuration resumes cache reconciliation', process.cwd(), [platform], /ENOENT|No such file/i);
+  assert.deepEqual(sharedCache.map(a => a.displayName).sort(), ['Second Tile', 'Test Shutter']);
+  assert.ok(sharedCache.some(entry => entry.UUID === firstCache[0].UUID));
+  await run('Removing one shared tile keeps the original shutter', process.cwd(), [platform], /ENOENT|No such file/i);
   assert.equal(cached(storage).length, 1);
   assert.equal(cached(storage)[0].UUID, firstCache[0].UUID);
   const {platform: alias, name, usbPort} = platform;
