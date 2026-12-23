@@ -17,6 +17,14 @@
         "description": "Device path to Selve USB-RF module (e.g. /dev/ttyUSB0)",
         "type": "string"
       },
+      "ventilationPercent": {
+        "title": "Ventilation position (%)",
+        "description": "Home percentage that recalls Position 1 on shutters with ventilation calibration enabled.",
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 99,
+        "default": 10
+      },
       "shutters": {
         "type": "array",
         "items": {
@@ -37,11 +45,23 @@
               "minimum": 0,
               "maximum": 63
             },
+            "enableVentilation": {
+              "title": "Enable ventilation calibration",
+              "description": "Use the shared ventilation percentage for this shutter. Set Position 1 to ventilation on the motor first.",
+              "type": "boolean",
+              "default": false
+            },
             "showIntermediate1": {
               "title": "Show position 1 button",
               "description": "Show a toggle button to allow moving to intermediate position 1",
               "type": "boolean",
               "default": false
+            },
+            "intermediate1Name": {
+              "title": "Position 1 button name",
+              "description": "Optional label, e.g. Ventilation. Leave blank for the original name.",
+              "type": "string",
+              "maxLength": 64
             },
             "showIntermediate2": {
               "title": "Show position 2 button",
@@ -49,11 +69,23 @@
               "type": "boolean",
               "default": false
             },
+            "intermediate2Name": {
+              "title": "Position 2 button name",
+              "description": "Optional label, e.g. Daytime. Leave blank for the original name.",
+              "type": "string",
+              "maxLength": 64
+            },
             "showStop": {
               "title": "Show stop button",
               "description": "Show a toggle button to stop the current movement",
               "type": "boolean",
               "default": false
+            },
+            "stopName": {
+              "title": "Stop button name",
+              "description": "Optional label, e.g. Stop. Leave blank for the original name.",
+              "type": "string",
+              "maxLength": 64
             }
           }
         }

@@ -14,6 +14,7 @@ import {
   parseCommeoStateMessage,
 } from "../dist/util/usb-rf.service.js";
 import { HomebridgeStatusState } from "../dist/data/commeo-state.js";
+import { Ventilation } from "../dist/util/ventilation.js";
 
 const log = {
   debug() {},
@@ -94,6 +95,7 @@ test("parses Selve event XML into HomeKit state", () => {
 
   assert.deepEqual(parsed, {
     device: "4",
+    reading: {status: 2, position: 0, target: 0, flags: 0},
     state: {
       CurrentPosition: 100,
       PositionState: HomebridgeStatusState.INCREASING,
@@ -109,6 +111,7 @@ test("parses getValues response XML into HomeKit state", () => {
 
   assert.deepEqual(parsed, {
     device: "4",
+    reading: {status: 3, position: 65535, target: 0, flags: 100},
     state: {
       CurrentPosition: 0,
       PositionState: HomebridgeStatusState.DECREASING,
@@ -387,4 +390,120 @@ test("routes intermediate commands through the ordered transport", async () => {
   await service.sendMoveIntermediatePosition(4, 2);
   assert.deepEqual(port.writes, [createMoveIntermediatePositionCommand(4, 2)]);
   service.shutdown();
+});
+
+function motorEvent(port, status, position, target = 0, flags = 32) {
+  const values = [4, status, position, target, flags].map(value => `<int>${value}</int>`).join("");
+  port.emit("data", `<methodCall><methodName>selve.GW.event.device</methodName><array>${values}</array></methodCall>`);
+}
+
+test("learning ignores stale, interrupted, expired and faulted moves and keeps the previous calibration", async t => {
+  const port = new MockSerialPort();
+  const service = mockService(port);
+  t.after(() => service.shutdown());
+  const learned = [];
+  const positions = [];
+  service.eventEmitter.on("4", state => positions.push(state.CurrentPosition));
+  service.setVentilation(4, new Ventilation(10, 52428, raw => learned.push(raw)));
+  t.mock.timers.enable({apis: ["Date"]});
+  for (const interrupt of [
+    () => motorEvent(port, 1, 45555),
+    () => motorEvent(port, 1, 45555, 46000),
+    () => motorEvent(port, 1, 45935, 45935),
+    () => motorEvent(port, 3, 44000, 46500),
+    () => motorEvent(port, 1, 46000, 0, 4),
+    () => motorEvent(port, 0, 46000),
+    () => t.mock.timers.tick(100000),
+    () => service.sendStop(4),
+    () => service.sendMovePosition(4, 60),
+    () => service.sendMoveIntermediatePosition(4, 2),
+    () => port.emit("data", "<methodResponse><fault>Failure</fault></methodResponse>"),
+    () => port.emit("data", "<methodResponse><array><string>selve.GW.command.device</string><int>0</int></array></methodResponse>"),
+    () => port.emit("data", "<methodCall><methodName>selve.GW.command.result</methodName><array><int>3</int><int>1</int><int>0</int></array></methodCall>"),
+  ]) {
+    await service.sendMovePosition(4, 10);
+    motorEvent(port, 3, 40000, 46000);
+    await interrupt();
+    motorEvent(port, 1, 46000);
+  }
+  await service.sendMovePosition(4, 10);
+  motorEvent(port, 1, 46000);
+  await service.sendMovePosition(4, 10);
+  motorEvent(port, 3, 40000, 0);
+  motorEvent(port, 1, 46000);
+  motorEvent(port, 1, 52428);
+  assert.deepEqual(learned, []);
+  assert.equal(positions.at(-1), 10);
+
+  await service.sendMoveIntermediatePosition(4, 1);
+  motorEvent(port, 2, 50000, 46000);
+  motorEvent(port, 1, 46000);
+  assert.deepEqual(learned, [46000]);
+  assert.equal(positions.at(-1), 10);
+});
+
+test("a near stop followed by a settled report learns the confirmed preset once", async t => {
+  const port = new MockSerialPort();
+  const service = mockService(port);
+  t.after(() => service.shutdown());
+  const learned = [];
+  const positions = [];
+  service.eventEmitter.on("4", state => positions.push(state.CurrentPosition));
+  service.setVentilation(4, new Ventilation(10, undefined, position => learned.push(position)));
+  await service.sendMovePosition(4, 10);
+  for (const raw of [31087, 41819, 52617]) {
+    motorEvent(port, 3, raw, 58195);
+  }
+  motorEvent(port, 1, 58130, 58195);
+  motorEvent(port, 1, 58195, 58195);
+  assert.deepEqual(learned, [58195]);
+  assert.deepEqual(positions.slice(-2), [10, 10]);
+});
+
+test("Position 1 aligns 11–13% ventilation stops at 10% even after using Position 2", async t => {
+  const port = new MockSerialPort();
+  const service = mockService(port);
+  t.after(() => service.shutdown());
+  const learned = [];
+  const positions = [];
+  service.eventEmitter.on("4", state => positions.push(state.CurrentPosition));
+  for (const percent of [11, 12, 13]) {
+    const raw = convertPositionToCommeo(percent);
+    service.setVentilation(4, new Ventilation(10, undefined, position => learned.push(position)));
+    await service.sendMovePosition(4, 10);
+    motorEvent(port, 3, 10000, raw);
+    motorEvent(port, 1, raw);
+    assert.equal(positions.at(-1), 10);
+
+    await service.sendMoveIntermediatePosition(4, 2);
+    assert.equal(port.writes.at(-1), createMoveIntermediatePositionCommand(4, 2));
+    motorEvent(port, 2, 50000, 26000);
+    motorEvent(port, 1, 26000);
+    assert.ok(positions.at(-1) > 50);
+    motorEvent(port, 1, raw);
+    assert.equal(positions.at(-1), 10);
+  }
+  assert.deepEqual(learned, [11, 12, 13].map(convertPositionToCommeo));
+});
+
+test("calibration is bounded, reversible and preserves full open and closed", async t => {
+  const port = new MockSerialPort();
+  const service = mockService(port);
+  t.after(() => service.shutdown());
+  const positions = [];
+  service.eventEmitter.on("4", state => positions.push(state.CurrentPosition));
+  service.setVentilation(4, new Ventilation(10, 52428, () => assert.fail("unexpected calibration")));
+  for (const [percent, raw] of [[0, 65535], [5, 58981], [55, 26214], [100, 0]]) {
+    await service.sendMovePosition(4, percent);
+    assert.ok(port.writes.at(-1).includes(`<int>7</int><int>1</int><int>${raw}</int>`));
+    motorEvent(port, 1, raw);
+    assert.equal(positions.at(-1), percent);
+  }
+  await service.sendMovePosition(4, 10);
+  assert.equal(port.writes.at(-1), createMoveIntermediatePositionCommand(4, 1));
+  port.emit("error", new Error("USB disconnected"));
+  await service.requestUpdate(4);
+  motorEvent(port, 3, 20000, 45000);
+  motorEvent(port, 1, 45000);
+  assert.equal(positions.at(-1), 23);
 });

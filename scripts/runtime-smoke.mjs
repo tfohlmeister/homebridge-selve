@@ -116,6 +116,11 @@ try {
   await run('Dynamic cached restart', process.cwd(), [platform], /ENOENT|No such file/i);
   assert.equal(cached(storage).length, 1);
   assert.deepEqual(identifiers(storage), after, 'Restart retains all AIDs and IIDs');
+  const named = {...platform.shutters[0], intermediate1Name: 'Wentylacja', intermediate2Name: 'Dzień', stopName: 'Stop'};
+  await run('Rename cached shutter buttons', process.cwd(), [{...platform, shutters: [named]}], /ENOENT|No such file/i);
+  assertRetainedIds(after, identifiers(storage));
+  const buttons = cached(storage)[0].services.filter(service => service.subtype);
+  assert.deepEqual(buttons.map(service => service.displayName), ['Wentylacja', 'Dzień', 'Stop']);
   await run('Invalid configuration retains cache', process.cwd(), [{...platform, usbPort: ''}], /Selve is inactive/);
   assert.equal(cached(storage)[0].UUID, firstCache[0].UUID);
   await run('Partial configuration keeps valid shutters running', process.cwd(), [{...platform, shutters: [
