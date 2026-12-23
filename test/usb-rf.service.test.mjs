@@ -13,7 +13,7 @@ import {
   createStopCommand,
   parseCommeoStateMessage,
 } from "../dist/util/usb-rf.service.js";
-import { HomebridgeStatusState } from "../dist/data/commeo-state.js";
+import { CommeoStatusState, HomebridgeStatusState } from "../dist/data/commeo-state.js";
 import { Ventilation } from "../dist/util/ventilation.js";
 import { commandResult } from "./fixtures/command-result.mjs";
 
@@ -638,14 +638,56 @@ test("a queued slider move uses the calibration learned before the serial write"
   assert.ok(port.writes.at(-1).includes("<int>31963</int>"));
 });
 
-test("only physical endpoints report fully open or closed at extreme ventilation settings", () => {
+test("calibrated shutters report 100% for measured open stops in status replies and events", async t => {
+  const port = new MockSerialPort();
+  const service = mockService(port);
+  t.after(() => service.shutdown());
+  for (const [device, preset, raw] of [[2, 57274, 32], [5, 57562, 24]]) {
+    const positions = [];
+    service.setVentilation(device, new Ventilation(10, preset, () => {}));
+    service.eventEmitter.on(String(device), state => positions.push(state.CurrentPosition));
+    await service.requestUpdate(device);
+    const values = [device, 1, raw, 0, 32].map(value => `<int>${value}</int>`).join("");
+    port.emit("data", `<methodResponse><array><string>selve.GW.device.getValues</string>${values}</array></methodResponse>`);
+    motorEvent(port, 2, raw, 0, 32, device);
+    motorEvent(port, 1, raw, 0, 32, device);
+    assert.deepEqual(positions, [100, 99, 100]);
+  }
+});
+
+test("open tolerance requires a stop within 0.1% and a calibrated reading that rounds to 100%", async t => {
+  const port = new MockSerialPort();
+  const service = mockService(port);
+  t.after(() => service.shutdown());
+  const positions = [];
+  service.eventEmitter.on("4", state => positions.push(state.CurrentPosition));
+  service.setVentilation(4, new Ventilation(10, 57534, () => {}));
+  await service.requestUpdate(4);
+  for (const status of [0, 2, 3, 1]) {
+    motorEvent(port, status, 65);
+  }
+  motorEvent(port, 1, 66);
+  motorEvent(port, 1, 65534);
+  motorEvent(port, 1, 65535);
+  assert.deepEqual(positions, [99, 99, 99, 100, 99, 1, 0]);
+
+  service.setVentilation(4, new Ventilation(10, 5850, () => {}));
+  motorEvent(port, 1, 65);
+  assert.equal(positions.at(-1), 99);
+});
+
+test("extreme ventilation settings cannot round distant positions to fully open or closed", () => {
   for (const percent of [1, 10, 99]) {
     const calibration = new Ventilation(percent, 57534, () => {});
     assert.equal(calibration.toHome(0), 100);
     assert.equal(calibration.toHome(65535), 0);
     assert.equal(calibration.toHome(57534), percent);
     for (let raw = 1; raw < 65535; raw++) {
-      const home = calibration.toHome(raw);
+      const home = calibration.toHome(raw, CommeoStatusState.STOPPED);
+      if (raw <= 65) {
+        assert.equal(home, 100);
+        continue;
+      }
       assert.ok(home >= 1 && home <= 99);
     }
   }

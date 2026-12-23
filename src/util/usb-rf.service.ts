@@ -206,7 +206,7 @@ export class USBRfService {
         if (stopped) {
           // A result can arrive after the final position event. Refresh Home now.
           const state = stateFromReading(stopped);
-          state.CurrentPosition = calibration.toHome(stopped.position) ?? state.CurrentPosition;
+          state.CurrentPosition = calibration.toHome(stopped.position, stopped.status) ?? state.CurrentPosition;
           this.eventEmitter.emit(String(device), state);
         }
       }
@@ -254,7 +254,7 @@ export class USBRfService {
             const { status, position, target, flags } = parsed.reading;
             this.log.debug(`Selve calibration device ${parsed.device}: status=${status} position=${position} target=${target} flags=${flags}`);
             calibration.observe(parsed.reading);
-            parsed.state.CurrentPosition = calibration.toHome(parsed.reading.position) ?? parsed.state.CurrentPosition;
+            parsed.state.CurrentPosition = calibration.toHome(position, status) ?? parsed.state.CurrentPosition;
           }
           this.eventEmitter.emit(parsed.device, parsed.state);
         } else {

@@ -5,6 +5,7 @@ export const VENTILATION_PRESET = 1;
 const START_TIMEOUT_MS = 10000;
 const TRAVEL_TIMEOUT_MS = 90000;
 const STOP_TOLERANCE = Math.floor(COMMEO_MAX_POSITION * 0.002);
+const OPEN_TOLERANCE = Math.floor(COMMEO_MAX_POSITION * 0.001);
 
 export interface MotorReading {
   status: CommeoStatusState;
@@ -104,7 +105,7 @@ export class Ventilation {
     return stopped;
   }
 
-  toHome(position: number): number | undefined {
+  toHome(position: number, status?: CommeoStatusState): number | undefined {
     if (this.position === undefined) {
       return undefined;
     }
@@ -114,7 +115,9 @@ export class Ventilation {
     const mapped = position >= this.position
       ? this.percent * (COMMEO_MAX_POSITION - position) / (COMMEO_MAX_POSITION - this.position)
       : 100 - (100 - this.percent) * position / this.position;
-    return Math.max(1, Math.min(99, Math.round(mapped)));
+    // Some motors report a small nonzero position at their upper limit.
+    const nearOpenStop = status === CommeoStatusState.STOPPED && position <= OPEN_TOLERANCE;
+    return Math.max(1, Math.min(nearOpenStop ? 100 : 99, Math.round(mapped)));
   }
 
   toMotorPercent(home: number): number {

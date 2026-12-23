@@ -75,7 +75,8 @@ list. Keep the other entries in place.
    confirmation is missing, let the shutter stop away from ventilation and try again.
 3. Each learned position now reads as **10%**, including after remote moves.
    The slider scales separately below and above that point. Fully closed and
-   fully open stay at **0%** and **100%**. Other percentages may still give
+   fully open stay at **0%** and **100%**. A stopped shutter within 0.1% of
+   its upper limit can round to **100%**. Other percentages may still give
    slightly different physical openings. Values near 1% or 99% leave less
    slider precision on one side of ventilation.
 
