@@ -8,7 +8,7 @@ import { SelveAcessoryConfig } from './data/selve-accessory-config.js';
 import { SelvePlatformConfig } from './data/selve-platform-config.js';
 import { SelveShutter } from './selve-shutter-accessory.js';
 import { USBRfService } from './util/usb-rf.service.js';
-import { Ventilation, VENTILATION_PRESET } from './util/ventilation.js';
+import { isIntermediate, Ventilation, VENTILATION_PRESET } from './util/ventilation.js';
 
 export const PLUGIN_NAME = 'homebridge-selve';
 export const PLATFORM_NAME = 'selve';
@@ -129,6 +129,7 @@ export class SelvePlatform implements DynamicPlatformPlugin {
 
     const configured = new Set<string>();
     const additions: PlatformAccessory[] = [];
+    const updates: PlatformAccessory[] = [];
     const byDevice = new Map<number, PlatformAccessory[]>();
     if (shutters.length > 0) {
       this.usbService = new USBRfService(this.log, this.config.usbPort);
@@ -145,12 +146,15 @@ export class SelvePlatform implements DynamicPlatformPlugin {
       }
       new SelveShutter(this.api.hap, this.log, shutter, this.usbService!, accessory);
       if (cached) {
-        this.api.updatePlatformAccessories([accessory]);
+        updates.push(accessory);
       } else {
         additions.push(accessory);
       }
     }
     this.configureVentilation(byDevice);
+    if (updates.length > 0) {
+      this.api.updatePlatformAccessories(updates);
+    }
     // Free slots for replacements on a full bridge, but never prune against a partial configuration.
     const removed = hasInvalidEntries ? [] : [...this.accessories.values()].filter(accessory => !configured.has(accessory.UUID));
     if (removed.length > 0) {
@@ -179,11 +183,17 @@ export class SelvePlatform implements DynamicPlatformPlugin {
     }
     for (const [device, tiles] of byDevice) {
       const saved = tiles.map(tile => tile.context.ventilation)
-        .find(entry => entry?.device === device && entry.preset === VENTILATION_PRESET);
-      this.usbService.setVentilation(device, new Ventilation(percent, saved?.position, position => {
+        .find(entry => entry?.device === device && entry.preset === VENTILATION_PRESET && isIntermediate(entry.position));
+      const cache = (position: number) => {
         for (const tile of tiles) {
           tile.context.ventilation = {device, preset: VENTILATION_PRESET, position};
         }
+      };
+      if (saved) {
+        cache(saved.position);
+      }
+      this.usbService.setVentilation(device, new Ventilation(percent, saved?.position, position => {
+        cache(position);
         this.api.updatePlatformAccessories(tiles);
         this.log.info(`Learned ventilation for device ${device} at ${position} (${percent}% in Home).`);
       }));

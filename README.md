@@ -66,17 +66,18 @@ list. Keep the other entries in place.
 ]
 ```
 
-1. Start with the selected shutters away from ventilation. Set them to **10%** in Home.
+1. Start with the selected shutters stopped and away from ventilation. Set them to **10%** in Home.
    The plugin recalls each motor's Position 1, even if its button is hidden.
    Position 2 remains independent and never changes the calibration.
 2. Let the shutters finish moving. Look for `Learned ventilation` for each device
-   in the Homebridge log. Learning requires gateway events showing a moving
-   target and a matching final position. If the move was interrupted or the
-   shutter was already at ventilation, move it away and try again.
+   in the Homebridge log. The gateway must confirm Position 1 for that motor
+   and report a moving target and a matching stop. If moves overlap or a
+   confirmation is missing, let the shutter stop away from ventilation and try again.
 3. Each learned position now reads as **10%**, including after remote moves.
    The slider scales separately below and above that point. Fully closed and
    fully open stay at **0%** and **100%**. Other percentages may still give
-   slightly different physical openings.
+   slightly different physical openings. Values near 1% or 99% leave less
+   slider precision on one side of ventilation.
 
 Shutters with calibration off keep the original linear slider, even if they
 were calibrated previously. If several tiles share a motor, every tile for

@@ -11,6 +11,8 @@ import { COMMEO_MAX_POSITION, VENTILATION_PRESET, type MotorReading, type Ventil
 
 const COMMEO_TIMEOUT = 10000;
 const COMMEO_COMMAND_DELAY = 500;
+const DRIVE_POS_1 = 3;
+const COMMAND_TYPE = 1;
 
 type SerialPortLike = Pick<SerialPort, "isOpen" | "open" | "close" | "on" | "removeListener" | "write" | "drain">;
 
@@ -76,8 +78,8 @@ export function createStopCommand(device: number): string {
 
 export function createMoveIntermediatePositionCommand(device: number, pos: 1 | 2): string {
   return `<methodCall><methodName>selve.GW.command.device</methodName><array><int>${device}</int><int>${
-    pos === 1 ? 3 : 5
-  }</int><int>1</int><int>0</int></array></methodCall>`;
+    pos === 1 ? DRIVE_POS_1 : 5
+  }</int><int>${COMMAND_TYPE}</int><int>0</int></array></methodCall>`;
 }
 
 export function createRequestUpdateCommand(device: number): string {
@@ -124,28 +126,31 @@ export function parseCommeoStateMessage(input: string): ParsedCommeoStateMessage
     return undefined;
   }
 
-  const device = String(payload[0]);
-  const stateStatus: CommeoStatusState = payload[1];
+  const reading = { status: payload[1], position: payload[2], target: payload[3], flags: payload[4] };
+  return { device: String(payload[0]), reading, state: stateFromReading(reading) };
+}
+
+function stateFromReading(reading: MotorReading): CommeoState {
   const PositionState =
-    stateStatus === CommeoStatusState.MOVING_UP
+    reading.status === CommeoStatusState.MOVING_UP
       ? HomebridgeStatusState.INCREASING
-      : stateStatus === CommeoStatusState.MOVING_DOWN
+      : reading.status === CommeoStatusState.MOVING_DOWN
       ? HomebridgeStatusState.DECREASING
       : HomebridgeStatusState.STOPPED;
-  const CurrentPosition = convertPositionToHomekit(payload[2]);
-  const flags = String(payload[4] ?? 0).split("");
+  const CurrentPosition = convertPositionToHomekit(reading.position);
+  const flags = String(reading.flags ?? 0).split("");
   const ObstructionDetected =
     flags[0] === "1" || flags[1] === "1" || flags[2] === "1";
 
-  return {
-    device,
-    reading: { status: stateStatus, position: payload[2], target: payload[3], flags: payload[4] },
-    state: {
-      CurrentPosition,
-      PositionState,
-      ObstructionDetected,
-    } as CommeoState,
-  };
+  return { CurrentPosition, PositionState, ObstructionDetected };
+}
+
+function deviceMask(value: unknown): bigint | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const bytes = Buffer.from(value, "base64");
+  return bytes.length === 8 && bytes.toString("base64") === value ? bytes.readBigUInt64LE() : undefined;
 }
 
 export class USBRfService {
@@ -176,6 +181,38 @@ export class USBRfService {
     }
   }
 
+  private handleCommandResult(result?: { int?: unknown; base64?: unknown }): void {
+    const fields = result?.int;
+    if (!Array.isArray(fields) || fields[0] !== String(DRIVE_POS_1) || fields[1] !== String(COMMAND_TYPE)) {
+      return;
+    }
+    // Selve §9.5 reports separate success and failure masks, starting at device 0.
+    const masks = Array.isArray(result?.base64) ? result.base64 : [];
+    const success = deviceMask(masks[0]);
+    const failure = deviceMask(masks[1]);
+    if (fields.length !== 3 || masks.length !== 2 || success === undefined || failure === undefined ||
+        (success & failure) !== 0n || (success | failure) === 0n || fields[2] !== (failure === 0n ? "1" : "0")) {
+      this.cancelLearning();
+      this.log.warn("Cannot identify motors in Selve Position 1 result");
+      return;
+    }
+    for (const [device, calibration] of this.ventilation) {
+      const bit = 1n << BigInt(device);
+      if (failure & bit) {
+        calibration.cancel();
+        this.log.warn(`Selve Position 1 failed for device ${device}`);
+      } else if (success & bit) {
+        const stopped = calibration.confirm();
+        if (stopped) {
+          // A result can arrive after the final position event. Refresh Home now.
+          const state = stateFromReading(stopped);
+          state.CurrentPosition = calibration.toHome(stopped.position) ?? state.CurrentPosition;
+          this.eventEmitter.emit(String(device), state);
+        }
+      }
+    }
+  }
+
   private handleData(connection: Connection, data: Buffer): void {
     if (connection.invalid) {
       return;
@@ -201,10 +238,13 @@ export class USBRfService {
         }
         const response = message.methodResponse?.array;
         const call = message.methodCall;
-        if ((response?.string === "selve.GW.command.device" && response.int === "0") ||
-            (call?.methodName === "selve.GW.command.result" && call.array?.int?.[2] === "0")) {
+        if (response?.string === "selve.GW.command.device" && response.int === "0") {
           this.cancelLearning();
           this.log.warn("Selve gateway reported a failed command");
+          continue;
+        }
+        if (call?.methodName === "selve.GW.command.result") {
+          this.handleCommandResult(call.array);
           continue;
         }
         const parsed = parseCommeoStateMessage(input);
@@ -324,14 +364,14 @@ export class USBRfService {
     return connection;
   }
 
-  private writeSerial(data: string, onWrite?: () => void): Promise<void> {
-    const command = this.commandQueue.then(() => this.writeSerialNow(data, onWrite));
+  private writeSerial(commandXml: () => string): Promise<void> {
+    const command = this.commandQueue.then(() => this.writeSerialNow(commandXml));
     this.commandQueue = command.catch(() => undefined).then(() =>
       this.stopped ? undefined : new Promise<void>((resolve) => setTimeout(resolve, this.commandDelayMs)));
     return command;
   }
 
-  private writeSerialNow(data: string, onWrite?: () => void): Promise<void> {
+  private writeSerialNow(commandXml: () => string): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false;
       let connection: Connection | undefined;
@@ -368,8 +408,7 @@ export class USBRfService {
             return;
           }
           phase = "writing to the port";
-          onWrite?.();
-          current.port.write(data, (error?: Error | null) => {
+          current.port.write(commandXml(), (error?: Error | null) => {
             if (settled) {
               return;
             }
@@ -405,29 +444,30 @@ export class USBRfService {
     if (calibration && targetPos === calibration.percent) {
       return this.sendMoveIntermediatePosition(device, VENTILATION_PRESET);
     }
-    const motorPercent = calibration?.toMotorPercent(targetPos) ?? targetPos;
-    return this.writeSerial(createMovePositionCommand(device, motorPercent), () => calibration?.cancel());
+    return this.writeSerial(() => {
+      calibration?.beginMove(false);
+      return createMovePositionCommand(device, calibration?.toMotorPercent(targetPos) ?? targetPos);
+    });
   }
 
   public sendStop(device: number): Promise<void> {
-    return this.writeSerial(createStopCommand(device), () => this.ventilation.get(device)?.cancel());
+    return this.writeSerial(() => {
+      this.ventilation.get(device)?.cancel();
+      return createStopCommand(device);
+    });
   }
 
   public sendMoveIntermediatePosition(
     device: number,
     pos: 1 | 2
   ): Promise<void> {
-    const calibration = this.ventilation.get(device);
-    return this.writeSerial(createMoveIntermediatePositionCommand(device, pos), () => {
-      if (pos === VENTILATION_PRESET) {
-        calibration?.begin();
-      } else {
-        calibration?.cancel();
-      }
+    return this.writeSerial(() => {
+      this.ventilation.get(device)?.beginMove(pos === VENTILATION_PRESET);
+      return createMoveIntermediatePositionCommand(device, pos);
     });
   }
 
   public requestUpdate(device: number): Promise<void> {
-    return this.writeSerial(createRequestUpdateCommand(device));
+    return this.writeSerial(() => createRequestUpdateCommand(device));
   }
 }

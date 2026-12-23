@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import initialize from '../dist/index.js';
 import { SelvePlatform } from '../dist/selve-platform.js';
 import { USBRfService } from '../dist/util/usb-rf.service.js';
+import { commandResult } from './fixtures/command-result.mjs';
 
 const require = createRequire(import.meta.url);
 const root = dirname(require.resolve('homebridge'));
@@ -443,6 +444,7 @@ test('only opted-in shutters recall Position 1 at 10% and learn their own calibr
   const positions = [57671, 52428];
   for (const [id, tile] of tiles.slice(0, 2).entries()) {
     assert.ok(writes[id].includes(`<int>${id}</int><int>3</int><int>1</int><int>0</int>`));
+    receive(commandResult([id]));
     event(id, 3, 20000, positions[id]);
     event(id, 1, positions[id]);
     assert.equal(await current(tile).handleGetRequest(), 10);
@@ -454,6 +456,12 @@ test('only opted-in shutters recall Position 1 at 10% and learn their own calibr
   assert.equal(await current(tiles[2]).handleGetRequest(), 20);
   assert.equal(await target(tiles[2]).handleGetRequest(), 20);
   assert.deepEqual(first.calls.updated, tiles.slice(0, 2));
+  await target(tiles[0]).handleSetRequest(50);
+  event(0, 2, 43000, 32040);
+  await target(tiles[0]).handleSetRequest(10);
+  event(0, 2, 32300, 32040);
+  event(0, 1, 32040, 32040);
+  receive(commandResult([], [0]));
   const cached = tiles.map(restore);
   first.api.emit('shutdown');
 
@@ -481,6 +489,29 @@ test('only opted-in shutters recall Position 1 at 10% and learn their own calibr
   assert.equal(current(changed.calls.updated[0]).value, 12);
   event(1, 1, positions[1]);
   assert.equal(current(changed.calls.updated[1]).value, 20);
+});
+
+test('a new alias retains calibration after the original tile is removed', t => {
+  const original = {name: 'Office', device: 4, enableVentilation: true};
+  const alias = {...original, name: 'Window'};
+  const first = setup(t, {...config, shutters: [original]});
+  first.launch();
+  const cached = restore(first.calls.registered[0]);
+  cached.context.ventilation = {device: 4, preset: 1, position: 57534};
+  first.api.emit('shutdown');
+
+  const second = setup(t, {...config, shutters: [alias, original]}, [cached]);
+  second.launch();
+  const copy = restore(second.calls.registered[0]);
+  second.api.emit('shutdown');
+
+  let reading;
+  t.mock.method(USBRfService.prototype, 'setVentilation', (device, calibration) => {
+    reading = calibration.toHome(57534);
+  });
+  const last = setup(t, {...config, shutters: [alias]}, [restore(cached), copy]);
+  last.launch();
+  assert.equal(reading, 10);
 });
 
 test('shared motors require every tile to opt in and malformed settings never enable calibration', t => {
