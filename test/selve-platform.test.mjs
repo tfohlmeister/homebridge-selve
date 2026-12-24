@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import initialize from '../dist/index.js';
 import { SelvePlatform } from '../dist/selve-platform.js';
 import { USBRfService } from '../dist/util/usb-rf.service.js';
+import { commandResult } from './fixtures/command-result.mjs';
 
 const require = createRequire(import.meta.url);
 const root = dirname(require.resolve('homebridge'));
@@ -87,6 +88,67 @@ test('restores cached services and handlers without duplicating accessories or c
   await stop.getCharacteristic(second.api.hap.Characteristic.On).handleSetRequest(true);
   assert.equal(stopped, 1);
   assert.equal(await stop.getCharacteristic(second.api.hap.Characteristic.On).handleGetRequest(), false);
+});
+
+test('renaming cached buttons keeps their identities, commands and Home overrides', async t => {
+  const shutter = {...config.shutters[0], showIntermediate1: true, showIntermediate2: true};
+  const first = setup(t, {...config, shutters: [shutter]});
+  first.launch();
+  const {Service, Characteristic} = first.api.hap;
+  const buttons = tile => ['1', '2', '3'].map(id => tile.getServiceById(Service.Switch, id));
+  const cached = restore(first.calls.registered[0]);
+  first.api.emit('shutdown');
+  const originals = buttons(cached);
+  const defaults = ['Bedroom Position 1', 'Bedroom Position 2', 'Bedroom Stop'];
+  assert.deepEqual(originals.map(button => button.displayName), defaults);
+  assert.ok(originals.every(button => !button.testCharacteristic(Characteristic.ConfiguredName)));
+
+  const named = {...shutter, intermediate1Name: ' Wentylacja ', intermediate2Name: 'Dzień', stopName: 'Stop'};
+  const second = setup(t, {...config, shutters: [named]}, [cached]);
+  second.launch();
+  const expected = ['Wentylacja', 'Dzień', 'Stop'];
+  const commands = [];
+  const [usb] = second.calls.usb;
+  usb.sendMoveIntermediatePosition = async (device, pos) => commands.push([device, pos]);
+  usb.sendStop = async device => commands.push([device, 'stop']);
+  for (const [i, button] of buttons(cached).entries()) {
+    assert.equal(button, originals[i]);
+    assert.equal(button.displayName, expected[i]);
+    assert.equal(button.getCharacteristic(Characteristic.Name).value, expected[i]);
+    assert.equal(button.getCharacteristic(Characteristic.ConfiguredName).value, expected[i]);
+    await button.getCharacteristic(Characteristic.On).handleSetRequest(true);
+  }
+  assert.deepEqual(commands, [[0, 1], [0, 2], [0, 'stop']]);
+  await originals[1].getCharacteristic(Characteristic.ConfiguredName).handleSetRequest('Góra');
+  const restored = restore(cached);
+  second.api.emit('shutdown');
+  const third = setup(t, {...config, shutters: [
+    {...named, intermediate1Name: 'Wietrzenie', intermediate2Name: 'Daytime', stopName: '   '},
+  ]}, [restored]);
+  third.launch();
+  const [vent, day, stop] = buttons(restored);
+  assert.equal(vent.getCharacteristic(Characteristic.ConfiguredName).value, 'Wietrzenie');
+  assert.equal(day.getCharacteristic(Characteristic.Name).value, 'Daytime');
+  assert.equal(day.getCharacteristic(Characteristic.ConfiguredName).value, 'Góra');
+  assert.equal(stop.displayName, defaults[2]);
+  assert.equal(stop.getCharacteristic(Characteristic.Name).value, defaults[2]);
+  assert.equal(stop.testCharacteristic(Characteristic.ConfiguredName), false);
+});
+
+test('new button names are per shutter and independent of visibility and calibration', t => {
+  const { api, calls, launch } = setup(t, {...config, shutters: [
+    {name: 'Door', device: 1, showIntermediate1: true, intermediate1Name: 'Wentylacja', stopName: 'Stop'},
+    {name: 'Window', device: 2, showIntermediate1: true, intermediate1Name: 'Noc', enableVentilation: true},
+    {name: 'Office', device: 3, showIntermediate1: true, intermediate1Name: 42, showStop: true, stopName: 'x'.repeat(65)},
+  ]});
+  launch();
+  const [door, window, office] = calls.registered;
+  const button = (tile, id) => tile.getServiceById(api.hap.Service.Switch, id);
+  assert.equal(button(door, '1').displayName, 'Wentylacja');
+  assert.equal(button(door, '3'), undefined);
+  assert.equal(button(window, '1').displayName, 'Noc');
+  assert.equal(button(office, '1').displayName, 'Office Position 1');
+  assert.equal(button(office, '3').displayName, 'Office Stop');
 });
 
 test('adds/removes configured shutters and reconciles optional buttons after restart', t => {
@@ -353,4 +415,128 @@ test('legacy string button flags keep cached switches and their identities', t =
   assert.deepEqual(next.calls.requested, [0]);
   assert.deepEqual(next.calls.removed, []);
   assert.equal(cached.getServiceById(next.api.hap.Service.Switch, '3'), stop);
+});
+
+test('only opted-in shutters recall Position 1 at 10% and learn their own calibration across restarts', async t => {
+  const { SerialPort } = await import('serialport');
+  let receive;
+  const writes = [];
+  t.mock.method(SerialPort.prototype, 'open', function (done) { receive = this.emit.bind(this, 'data'); done(); });
+  t.mock.method(SerialPort.prototype, 'write', (xml, done) => { writes.push(xml); done(); });
+  t.mock.method(SerialPort.prototype, 'drain', done => done());
+  const settings = {...config, shutters: [
+    {name: 'Window', device: 0, enableVentilation: true},
+    {name: 'Door', device: 1, enableVentilation: true},
+    {name: 'Other window', device: 2},
+  ]};
+  const first = setup(t, settings);
+  first.launch();
+  const { Service, Characteristic } = first.api.hap;
+  const current = accessory => accessory.getService(Service.WindowCovering).getCharacteristic(Characteristic.CurrentPosition);
+  const target = accessory => accessory.getService(Service.WindowCovering).getCharacteristic(Characteristic.TargetPosition);
+  const event = (id, status, value, goal = 0) => {
+    const ints = [id, status, value, goal, 32].map(n => `<int>${n}</int>`).join('');
+    receive(`<methodCall><methodName>selve.GW.event.device</methodName><array>${ints}</array></methodCall>`);
+  };
+  const tiles = first.calls.registered;
+  assert.deepEqual(writes, []);
+  await Promise.all(tiles.map(tile => target(tile).handleSetRequest(10)));
+  const positions = [57671, 52428];
+  for (const [id, tile] of tiles.slice(0, 2).entries()) {
+    assert.ok(writes[id].includes(`<int>${id}</int><int>3</int><int>1</int><int>0</int>`));
+    receive(commandResult([id]));
+    event(id, 3, 20000, positions[id]);
+    event(id, 1, positions[id]);
+    assert.equal(await current(tile).handleGetRequest(), 10);
+    assert.equal(await target(tile).handleGetRequest(), 10);
+  }
+  assert.ok(writes[2].includes('<int>2</int><int>7</int><int>1</int><int>58981</int>'));
+  event(2, 3, 20000, positions[1]);
+  event(2, 1, positions[1]);
+  assert.equal(await current(tiles[2]).handleGetRequest(), 20);
+  assert.equal(await target(tiles[2]).handleGetRequest(), 20);
+  assert.deepEqual(first.calls.updated, tiles.slice(0, 2));
+  await target(tiles[0]).handleSetRequest(50);
+  event(0, 2, 43000, 32040);
+  await target(tiles[0]).handleSetRequest(10);
+  event(0, 2, 32300, 32040);
+  event(0, 1, 32040, 32040);
+  receive(commandResult([], [0]));
+  const cached = tiles.map(restore);
+  first.api.emit('shutdown');
+
+  const next = setup(t, {...settings, ventilationPercent: 5}, cached);
+  next.launch();
+  await target(cached[0]).handleSetRequest(100);
+  for (const [id, tile] of cached.slice(0, 2).entries()) {
+    event(id, 1, 0);
+    assert.equal(current(tile).value, 100);
+    const ints = [id, 1, positions[id], 0, 32].map(n => `<int>${n}</int>`).join('');
+    receive(`<methodResponse><array><string>selve.GW.device.getValues</string>${ints}</array></methodResponse>`);
+    assert.equal(await current(tile).handleGetRequest(), 5);
+    assert.equal(target(tile).value, 5);
+  }
+  next.api.emit('shutdown');
+
+  const changed = setup(t, {...settings, ventilationPercent: 10, shutters: [
+    {name: 'Window', device: 2, enableVentilation: true},
+    {name: 'Door', device: 1, enableVentilation: false},
+  ]}, cached.slice(0, 2).map(restore));
+  changed.launch();
+  await target(changed.calls.updated[1]).handleSetRequest(10);
+  assert.ok(writes.at(-1).includes('<int>1</int><int>7</int><int>1</int><int>58981</int>'));
+  event(2, 1, positions[0]);
+  assert.equal(current(changed.calls.updated[0]).value, 12);
+  event(1, 1, positions[1]);
+  assert.equal(current(changed.calls.updated[1]).value, 20);
+});
+
+test('a new alias retains calibration after the original tile is removed', t => {
+  const original = {name: 'Office', device: 4, enableVentilation: true};
+  const alias = {...original, name: 'Window'};
+  const first = setup(t, {...config, shutters: [original]});
+  first.launch();
+  const cached = restore(first.calls.registered[0]);
+  cached.context.ventilation = {device: 4, preset: 1, position: 57534};
+  first.api.emit('shutdown');
+
+  const second = setup(t, {...config, shutters: [alias, original]}, [cached]);
+  second.launch();
+  const copy = restore(second.calls.registered[0]);
+  second.api.emit('shutdown');
+
+  let reading;
+  t.mock.method(USBRfService.prototype, 'setVentilation', (device, calibration) => {
+    reading = calibration.toHome(57534);
+  });
+  const last = setup(t, {...config, shutters: [alias]}, [restore(cached), copy]);
+  last.launch();
+  assert.equal(reading, 10);
+});
+
+test('shared motors require every tile to opt in and malformed settings never enable calibration', t => {
+  const configured = [];
+  t.mock.method(USBRfService.prototype, 'setVentilation', (device, calibration) => {
+    configured.push([device, calibration.percent]);
+  });
+  const { calls, launch } = setup(t, {...config, ventilationPercent: 15, shutters: [
+    {name: 'Window', device: 0, enableVentilation: true},
+    {name: 'Window alias', device: 0},
+    {name: 'Door', device: 1, enableVentilation: true},
+    {name: 'Door alias', device: 1, enableVentilation: true},
+    {name: 'Other window', device: 2, enableVentilation: 'true'},
+    {name: 'Other door', device: 3},
+    {name: 'Other door alias', device: 3, enableVentilation: true},
+  ]});
+  launch();
+  assert.deepEqual(configured, [[1, 15]]);
+  assert.ok(calls.warnings.some(message => message.includes('enableVentilation must be a boolean')));
+  assert.equal(calls.warnings.filter(message => message.includes('Ventilation disabled')).length, 2);
+});
+
+test('out-of-range ventilation settings leave the default slider active', async t => {
+  const { calls, launch } = setup(t, {...config, ventilationPercent: 100});
+  launch();
+  assert.match(calls.warnings[0], /ventilationPercent/);
+  assert.deepEqual(calls.requested, [0]);
 });

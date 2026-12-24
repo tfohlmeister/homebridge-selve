@@ -41,12 +41,35 @@ export class SelveShutter {
     this.shutterService = accessory.getService(hap.Service.WindowCovering)
       ?? accessory.addService(new hap.Service.WindowCovering(this.name));
     this.informationService = accessory.getService(hap.Service.AccessoryInformation)!;
-    this.intermediate1SwitchService = accessory.getServiceById(hap.Service.Switch, "1")
-      ?? new hap.Service.Switch(`${this.name} Position 1`, "1");
-    this.intermediate2SwitchService = accessory.getServiceById(hap.Service.Switch, "2")
-      ?? new hap.Service.Switch(`${this.name} Position 2`, "2");
-    this.stopSwitchService = accessory.getServiceById(hap.Service.Switch, "3")
-      ?? new hap.Service.Switch(`${this.name} Stop`, "3");
+
+    const button = (subtype: string, suffix: string, customName?: string): Service => {
+      const { Name, ConfiguredName } = hap.Characteristic;
+      const label = typeof customName === "string" && customName.length <= 64 ? customName.trim() : "";
+      const name = label || `${this.name} ${suffix}`;
+      const service = accessory.getServiceById(hap.Service.Switch, subtype)
+        ?? new hap.Service.Switch(name, subtype);
+      const previous = service.displayName;
+      service.displayName = name;
+      service.updateCharacteristic(Name, name);
+
+      // Preserve names edited in Home when the plugin's suggested name changes.
+      if (service.testCharacteristic(ConfiguredName)) {
+        const configured = service.getCharacteristic(ConfiguredName);
+        if (configured.value === previous) {
+          if (label) {
+            configured.updateValue(label);
+          } else {
+            service.removeCharacteristic(configured);
+          }
+        }
+      } else if (label) {
+        service.addCharacteristic(ConfiguredName).updateValue(label);
+      }
+      return service;
+    };
+    this.intermediate1SwitchService = button("1", "Position 1", config.intermediate1Name);
+    this.intermediate2SwitchService = button("2", "Position 2", config.intermediate2Name);
+    this.stopSwitchService = button("3", "Stop", config.stopName);
 
     const requireState = () => {
       if (!this.stateKnown) {

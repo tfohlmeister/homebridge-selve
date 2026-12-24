@@ -47,39 +47,77 @@ Selve shutters on restart. Keep the list when editing `config.json` by hand.
 ]
 ```
 
-### Add virtual buttons to move to saved intermediate positions (optional)
+### Align ventilation on selected shutters (optional)
 
-You can add up to two virtual buttons to move your shutters to predefined, saved intermediate positions (position 1 or 2). At the moment this plugin can't detect whether the current position is an intermediate position or not, so it simply turns off the virtual button immediately after turning it on and triggering the command.
+Check that **Position 1** opens just the ventilation gaps on each shutter you
+want to calibrate. In Homebridge, leave **Ventilation position (%)** at **10**
+and turn on **Enable ventilation calibration** for those shutters only. Save
+and restart Homebridge. This leaves the motors and their presets untouched.
 
-To add the buttons, simply add `showIntermediate1` and/or `showIntermediate2` to the config:
+For example, to try one window and one door, set `"ventilationPercent": 10`
+at platform level and edit the matching entries in your existing `shutters`
+list. Keep the other entries in place.
 
-```JSON
-"platforms": [
-  {
-    "name": "Selve",
-    "platform": "selve",
-    "usbPort": "/dev/ttyUSB0",
-    "shutters": [
-        {
-            "name": "Livingroom",
-            "device": 4,
-            "showIntermediate1": true,
-            "showIntermediate2": true
-        }
-    ]
-  }
+```json
+[
+  { "name": "Window", "device": 0, "enableVentilation": true },
+  { "name": "Door", "device": 1, "enableVentilation": true },
+  { "name": "Other window", "device": 2 }
 ]
 ```
 
-### Add a virtual button to stop any movement (optional)
+1. Start with the selected shutters stopped and away from ventilation. Set them to **10%** in Home.
+   The plugin recalls each motor's Position 1, even if its button is hidden.
+   Position 2 remains independent and never changes the calibration.
+2. Let the shutters finish moving. Look for `Learned ventilation` for each device
+   in the Homebridge log. The gateway must confirm Position 1 for that motor
+   and report a moving target and a matching stop. If moves overlap or a
+   confirmation is missing, let the shutter stop away from ventilation and try again.
+3. Each learned position now reads as **10%**, including after remote moves.
+   The slider scales separately below and above that point. Fully closed and
+   fully open stay at **0%** and **100%**. A stopped shutter within 0.1% of
+   its upper limit can round to **100%**. Other percentages may still give
+   slightly different physical openings. Values near 1% or 99% leave less
+   slider precision on one side of ventilation.
 
-You can add another virtual button for stopping any current movement. Simply add `showStop` to any shutter in your config, in the same style as above.
+Shutters with calibration off keep the original linear slider, even if they
+were calibrated previously. If several tiles share a motor, every tile for
+that motor must opt in.
+
+Homebridge caches the raw position per motor. Changing the shared percentage
+(1–99) reuses the calibration. After reprogramming Position 1, recall it again
+from Home to update the calibration. Without a verified move, the previous
+calibration or the original linear scale stays in use.
+
+### Show and name shutter buttons (optional)
+
+Each shutter can show buttons for Position 1, Position 2 and Stop. These are
+momentary switches that turn off after sending their command. They work with
+or without ventilation calibration.
+
+In Homebridge, enable the buttons you want and enter a name beside each one.
+Custom names appear without a shutter prefix. A blank name restores the
+original label, such as `Livingroom Position 1`. Naming a hidden button leaves
+it hidden. For example, a single entry in `shutters` could look like this.
+
 ```JSON
-...
-"showStop": true,
-...
-
+{
+  "name": "Livingroom",
+  "device": 4,
+  "showIntermediate1": true,
+  "intermediate1Name": "Ventilation",
+  "showIntermediate2": true,
+  "intermediate2Name": "Daytime",
+  "showStop": true,
+  "stopName": "Stop"
+}
 ```
+
+Keep the shutter's `name` unchanged when renaming buttons. Save and restart
+Homebridge. Apple Home may retain a name you previously set there. If a
+button still shows its old label, open the shutter's settings in Home,
+choose **Accessories**, then open the individual button's settings to edit
+its name.
 
 
 ## Plugin Development
