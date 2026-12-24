@@ -1,6 +1,6 @@
 {
   "name": "homebridge-selve",
-  "version": "4.0.1",
+  "version": "4.1.0",
   "description": "Selve Remote Shutter Support for Homebridge: https://github.com/homebridge/homebridge",
   "type": "module",
   "license": "MIT",

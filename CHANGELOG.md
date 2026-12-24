@@ -1,3 +1,11 @@
+#### 4.1.0 (2026-12-24)
+
+* Add optional ventilation calibration per shutter. Selecting the shared ventilation percentage (10% by default) recalls each motor's own Position 1, so one Apple Home scene can open the ventilation gaps on all of them. Calibrated positions are kept across restarts.
+* Add optional custom names for the Position 1, Position 2 and Stop buttons.
+* Both features are off by default. Existing configurations keep their behavior and no configuration changes are needed.
+
+Thanks to @cojoj (#49).
+
 #### 4.0.1 (2026-12-22)
 
 * Declare HomeKit (HAP) support and link to the plugin homepage in Homebridge.
