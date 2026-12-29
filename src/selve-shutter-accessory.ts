@@ -274,10 +274,8 @@ export class SelveShutter {
     this.updatePending = true;
     try {
       await this.usbService.requestUpdate(this.device);
-    } catch (error) {
-      if (!this.stopped) {
-        this.log.warn(`[${this.name}] Status request failed; retrying`, String(error));
-      }
+    } catch {
+      // The shared USB service reports the outage once for all shutters.
     } finally {
       this.updatePending = false;
       this.scheduleUpdate();
