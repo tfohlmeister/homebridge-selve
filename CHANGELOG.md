@@ -1,3 +1,11 @@
+#### 4.1.1 (2026-12-29)
+
+* Log one warning per USB outage instead of one per shutter. The next warning appears only after the gateway has delivered valid shutter data again. Failed moves are still reported per shutter.
+* Update fast-xml-parser to 5.12.2.
+* No configuration changes are needed.
+
+Thanks to @cojoj (#50).
+
 #### 4.1.0 (2026-12-24)
 
 * Add optional ventilation calibration per shutter. Selecting the shared ventilation percentage (10% by default) recalls each motor's own Position 1, so one Apple Home scene can open the ventilation gaps on all of them. Calibrated positions are kept across restarts.
