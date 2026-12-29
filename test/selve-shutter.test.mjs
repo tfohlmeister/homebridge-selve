@@ -249,12 +249,15 @@ for (const failure of ["disconnect", "write timeout"]) {
         cb();
       }
     }
-    const usb = new USBRfService(log, "/dev/mock", {
+    const warnings = [];
+    const record = (...args) => warnings.push(args.join(" "));
+    const logger = {...log, warn: record, error: record};
+    const usb = new USBRfService(logger, "/dev/mock", {
       commandDelayMs: 0, timeoutMs: 100,
       serialPortFactory: () => { const port = new Port(); ports.push(port); return port; },
     });
     const currents = Array.from({length: 64}, (_, device) => {
-      const shutter = new SelveShutter(hap, log, {name: `Shutter ${device}`, device}, usb, makeAccessory(`Shutter ${device}`));
+      const shutter = new SelveShutter(hap, logger, {name: `Shutter ${device}`, device}, usb, makeAccessory(`Shutter ${device}`));
       return shutter.getServices().find(s => s.UUID === hap.Service.WindowCovering.UUID)
         .getCharacteristic(hap.Characteristic.CurrentPosition);
     });
@@ -277,6 +280,9 @@ for (const failure of ["disconnect", "write timeout"]) {
       }
       await advance(1000);
       await drainQueue();
+      assert.equal(warnings.length, 1, "all 64 shutters share one outage warning");
+      assert.ok(warnings[0].includes("/dev/mock"));
+      assert.match(warnings[0], failure === "disconnect" ? /USB removed/ : /timeout/i);
       absent = false;
       dropReply = true;
       await advance(2000);
@@ -287,6 +293,9 @@ for (const failure of ["disconnect", "write timeout"]) {
       for (const current of currents) { assert.equal(await current.handleGetRequest(), 50); }
       assert.ok(ports.length > 1);
       assert.ok(ports.slice(1).flatMap(p => p.writes).every(xml => xml.includes("getValues")));
+      assert.equal(warnings.length, 1);
+      ports.at(-1).emit("close");
+      assert.equal(warnings.length, 2, "a new disconnect after recovery warns again");
     } finally { usb.shutdown(); }
   });
 }

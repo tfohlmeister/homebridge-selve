@@ -160,6 +160,7 @@ export class USBRfService {
   private commandQueue: Promise<void> = Promise.resolve();
   private rejectCommand: ((error: Error) => void) | undefined;
   private stopped = false;
+  private outageReported = false;
   private readonly serialPortFactory: (path: string, baudRate: number) => SerialPortLike;
   private readonly commandDelayMs: number;
   private readonly timeoutMs: number;
@@ -249,6 +250,8 @@ export class USBRfService {
         }
         const parsed = parseCommeoStateMessage(input);
         if (parsed) {
+          // Reopening the port alone doesn't prove the gateway is responding.
+          this.outageReported = false;
           const calibration = this.ventilation.get(Number(parsed.device));
           if (calibration) {
             const { status, position, target, flags } = parsed.reading;
@@ -297,6 +300,13 @@ export class USBRfService {
     });
   }
 
+  private reportOutage(error: Error): void {
+    if (!this.stopped && !this.outageReported) {
+      this.outageReported = true;
+      this.log.warn(`Selve USB gateway unavailable on ${this.port}: ${error.message}. Retrying status requests automatically.`);
+    }
+  }
+
   private invalidate(connection: Connection, error: Error): void {
     if (!connection.invalid) {
       connection.invalid = true;
@@ -304,6 +314,7 @@ export class USBRfService {
       connection.port.removeListener("data", connection.onData);
       connection.rejectReady(error);
       if (this.connection === connection) {
+        this.reportOutage(error);
         this.cancelLearning();
         this.rejectCommand?.(error);
         this.eventEmitter.emit("unavailable");
@@ -339,10 +350,7 @@ export class USBRfService {
     };
     this.connection = connection;
     port.on("data", connection.onData);
-    port.on("error", (error: Error) => {
-      this.log.error("Selve USB error", error.message);
-      this.invalidate(connection, error);
-    });
+    port.on("error", (error: Error) => this.invalidate(connection, error));
     port.on("close", () => {
       this.invalidate(connection, new Error("Selve USB connection closed"));
     });
@@ -386,6 +394,8 @@ export class USBRfService {
         if (error) {
           if (connection) {
             this.invalidate(connection, error);
+          } else {
+            this.reportOutage(error);
           }
           reject(error);
         } else {

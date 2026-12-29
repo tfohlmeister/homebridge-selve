@@ -246,6 +246,45 @@ test("failed open does not poison subsequent connection attempts", async () => {
   service.shutdown();
 });
 
+test("warns once when USB is missing at startup, even if a retry opens a silent port", async () => {
+  const warnings = [];
+  const silent = new MockSerialPort();
+  const missing = new MockSerialPort();
+  missing.open = cb => cb(new Error("missing USB device"));
+  const ports = [missing, silent, new MockSerialPort()];
+  const service = new USBRfService({...log, warn: message => warnings.push(message)}, "/dev/mock", {
+    serialPortFactory: () => ports.shift(), commandDelayMs: 0,
+  });
+  await assert.rejects(service.requestUpdate(4), /missing USB/);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /missing USB device/);
+  await service.requestUpdate(5);
+  silent.emit("error", new Error("USB disconnected"));
+  await service.requestUpdate(4);
+  assert.equal(warnings.length, 1);
+  service.shutdown();
+});
+
+test("reports a port creation failure only once across status retries", async () => {
+  const warnings = [];
+  const service = new USBRfService({...log, warn: message => warnings.push(message)}, "/dev/mock", {
+    serialPortFactory: () => { throw new Error("Cannot create port"); }, commandDelayMs: 0,
+  });
+  await assert.rejects(service.requestUpdate(4), /Cannot create port/);
+  await assert.rejects(service.requestUpdate(5), /Cannot create port/);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /Cannot create port/);
+  service.shutdown();
+});
+
+test("shutting down a healthy gateway does not report an outage", async () => {
+  const service = new USBRfService({...log, warn: assert.fail}, "/dev/mock", {
+    serialPortFactory: () => new MockSerialPort(), commandDelayMs: 0,
+  });
+  await service.requestUpdate(4);
+  service.shutdown();
+});
+
 test("waits for hardware drain before starting the next queued command", async () => {
   const port = new MockSerialPort();
   let drain;
