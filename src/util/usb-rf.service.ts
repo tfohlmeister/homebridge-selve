@@ -138,9 +138,8 @@ function stateFromReading(reading: MotorReading): CommeoState {
       ? HomebridgeStatusState.DECREASING
       : HomebridgeStatusState.STOPPED;
   const CurrentPosition = convertPositionToHomekit(reading.position);
-  const flags = String(reading.flags ?? 0).split("");
-  const ObstructionDetected =
-    flags[0] === "1" || flags[1] === "1" || flags[2] === "1";
+  // Selve §4.8 encodes unreachable, overload and obstruction in bits 0–2.
+  const ObstructionDetected = ((reading.flags ?? 0) & 0b111) !== 0;
 
   return { CurrentPosition, PositionState, ObstructionDetected };
 }
