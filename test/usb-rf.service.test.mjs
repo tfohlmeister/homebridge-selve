@@ -121,6 +121,18 @@ test("parses getValues response XML into HomeKit state", () => {
   });
 });
 
+test("reads obstruction flags as a bit mask in events and status replies", () => {
+  for (const flags of [0, 1, 2, 4, 16, 32, 34, 36, 112]) {
+    const values = `<int>4</int><int>1</int><int>0</int><int>0</int><int>${flags}</int>`;
+    for (const frame of [
+      `<methodCall><methodName>selve.GW.event.device</methodName><array>${values}</array></methodCall>`,
+      `<methodResponse><array><string>selve.GW.device.getValues</string>${values}</array></methodResponse>`,
+    ]) {
+      assert.equal(parseCommeoStateMessage(frame).state.ObstructionDetected, [1, 2, 4, 34, 36].includes(flags), frame);
+    }
+  }
+});
+
 test("ignores unknown and fault XML without throwing", () => {
   assert.equal(
     parseCommeoStateMessage("<methodCall><methodName>other.method</methodName></methodCall>"),
