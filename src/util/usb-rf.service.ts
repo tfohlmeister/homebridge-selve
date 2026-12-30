@@ -24,6 +24,7 @@ const MOVE_QUEUE_MS = 5000;
 const REFRESH_DELAYS_MS = [1000, 2000, 4000, 8000, 16000];
 // Only extend a trip still in motion, covering the 90 s ventilation window.
 const TRAVEL_DELAYS_MS = [15000, 20000, 25000];
+const RECOVERY_DELAY_MS = 30000;
 
 export class SupersededCommandError extends Error {}
 
@@ -58,6 +59,7 @@ interface Refresh {
   previous?: number;
   afterStop?: boolean;
   moving?: boolean;
+  recovering?: boolean;
   progress?: boolean;
   attempts: number;
   timer?: NodeJS.Timeout;
@@ -217,9 +219,10 @@ export class USBRfService {
   private readonly pending = new Set<Pending>();
   private readonly missingResults = new Set<string>();
   private missingResponse = false;
+  private rejection?: Set<Pending>;
   private readonly lastStop = new Map<number, LastStop>();
   private readonly refreshes = new Map<number, Refresh>();
-  private readonly reads = new Map<number, {owner?: Refresh; overlap: boolean}>();
+  private readonly reads = new Map<number, {owner?: Refresh; overlap: boolean; sentAt: number}>();
   private rejectCommand: ((error: Error) => void) | undefined;
   private readonly trace: string[] = [];
   private nextTraceAt = 0;
@@ -305,6 +308,9 @@ export class USBRfService {
       if (!pending) {
         continue;
       }
+      if (!late) {
+        this.rejection?.delete(pending);
+      }
       if (failure & bit) {
         pending.finish(new Error(`Selve command ${command} failed for device ${device}`));
       } else if (late) {
@@ -313,6 +319,15 @@ export class USBRfService {
       } else {
         pending.finish();
       }
+    }
+    this.resolveRejection();
+  }
+
+  private resolveRejection(): void {
+    // A motor-specific result rules that motor out of an anonymous rejection.
+    if (this.rejection?.size === 1) {
+      const [pending] = this.rejection;
+      pending.finish(new Error(`Selve gateway rejected command for device ${pending.device}`));
     }
   }
 
@@ -323,13 +338,11 @@ export class USBRfService {
       return;
     }
     const unacknowledged = [...this.pending].filter(p => !p.acknowledged);
-    if (unacknowledged.length === 1) {
-      const pending = unacknowledged[0];
-      if (accepted) {
-        pending.acknowledged = true;
-      } else {
-        pending.finish(new Error(`Selve gateway rejected command for device ${pending.device}`));
-      }
+    if (unacknowledged.length === 1 && accepted) {
+      unacknowledged[0].acknowledged = true;
+    } else if (!accepted) {
+      this.rejection = new Set(unacknowledged);
+      this.resolveRejection();
     }
   }
 
@@ -342,7 +355,7 @@ export class USBRfService {
     if (this.refreshes.get(device) !== refresh) {
       return;
     }
-    const delay = REFRESH_DELAYS_MS[refresh.attempts] ??
+    const delay = refresh.recovering ? RECOVERY_DELAY_MS : REFRESH_DELAYS_MS[refresh.attempts] ??
       (refresh.moving ? TRAVEL_DELAYS_MS[refresh.attempts - REFRESH_DELAYS_MS.length] : undefined);
     if (delay === undefined) {
       // The final read still needs time to receive its asynchronous reply.
@@ -352,10 +365,9 @@ export class USBRfService {
           this.scheduleRefresh(device, refresh);
           return;
         }
-        this.cancelRefresh(device);
-        if (refresh.moving) {
-          this.eventEmitter.emit("unavailable", device);
-        }
+        refresh.recovering = true;
+        this.eventEmitter.emit("unavailable", device);
+        this.scheduleRefresh(device, refresh);
       }, RESULT_TIMEOUT_MS);
     } else {
       refresh.timer = setTimeout(async () => {
@@ -389,6 +401,9 @@ export class USBRfService {
       }
     }
     if (refresh) {
+      if (refresh.recovering && !stopped && !fault) {
+        return false;
+      }
       if (stopped) {
         const preset = refresh.command === DRIVE_POS_1 || refresh.command === DRIVE_POS_2;
         const cached = refresh.command !== STOP &&
@@ -397,15 +412,17 @@ export class USBRfService {
         if (!fault && refresh.attempts < 3 && !near(refresh.destination) && (cached || displaced)) {
           return false;
         }
-        refresh.progress = !fault && (!poll || refresh.progress) && (refresh.command === STOP || near(refresh.destination));
+        refresh.progress = !fault && (refresh.command === STOP ||
+          (near(refresh.destination) && ((!refresh.moving && !poll) || refresh.progress)));
         this.cancelRefresh(device);
       } else if (reading.status === CommeoStatusState.MOVING_UP || reading.status === CommeoStatusState.MOVING_DOWN) {
         refresh.moving = true;
         if (refresh.command === DRIVE_POS_1 || refresh.command === DRIVE_POS_2) {
           refresh.destination = reading.target;
           refresh.progress = !fault && isIntermediate(reading.target);
-        } else if (refresh.command === DRIVE_POS && reading.target === refresh.destination) {
-          refresh.progress = !fault;
+        } else if (refresh.command === DRIVE_POS) {
+          refresh.progress = !fault && reading.target !== undefined && reading.target === refresh.destination &&
+            (reading.status === CommeoStatusState.MOVING_UP ? reading.position > reading.target : reading.position < reading.target);
         }
       }
     }
@@ -454,7 +471,8 @@ export class USBRfService {
         }
         const message = parser.parse(input);
         if (message.methodResponse?.fault) {
-          if (!this.reads.size) {
+          // A lost status reply must not shield unrelated commands from faults forever.
+          if (![...this.reads.values()].some(read => Date.now() - read.sentAt < RESULT_TIMEOUT_MS)) {
             this.handleResponse(false);
           }
           this.reportFault(message.methodResponse.fault);
@@ -647,15 +665,17 @@ export class USBRfService {
     }
     return new Promise((resolve, reject) => {
       const queued: Queued = {...request, resolve, reject, owner, queuedAt: performance.now()};
+      const index = this.queue.findIndex(q => command === STOP ? q.command !== STOP :
+        command !== undefined && q.command === undefined);
+      const ahead = index === -1 ? this.queue.length : index;
       if (command !== undefined && command !== STOP) {
+        // Allow for normal serial pacing in a scene, but still expire stalled writes.
         queued.expiry = setTimeout(() => {
           this.queue.splice(this.queue.indexOf(queued), 1);
           reject(new Error(`Queued move expired for device ${device}`));
-        }, MOVE_QUEUE_MS);
+        }, MOVE_QUEUE_MS + ahead * this.commandDelayMs);
       }
-      const index = this.queue.findIndex(q => command === STOP ? q.command !== STOP :
-        command !== undefined && q.command === undefined);
-      this.queue.splice(index === -1 ? this.queue.length : index, 0, queued);
+      this.queue.splice(ahead, 0, queued);
       void this.runQueue();
     });
   }
@@ -670,7 +690,9 @@ export class USBRfService {
       if (previous.device !== device) {
         continue;
       }
-      if (command === STOP) {
+      if (previous.command === STOP) {
+        previous.finish(new SupersededCommandError(`Superseded Stop for device ${device}`));
+      } else if (command === STOP) {
         previous.interrupted = true;
       } else if (previous.command === command) {
         this.missingResults.add(key);
@@ -681,7 +703,7 @@ export class USBRfService {
     this.cancelRefresh(device);
     const refresh: Refresh = {
       command, attempts: 0, start: this.lastStop.get(device)?.position,
-      previous: prior?.destination, afterStop: prior?.command === STOP,
+      previous: prior?.destination, afterStop: command !== STOP && prior?.command === STOP,
       destination: command === DRIVE_POS && target !== undefined
         ? convertPositionToCommeo(calibration?.toMotorPercent(target) ?? target) : undefined,
     };
@@ -698,6 +720,9 @@ export class USBRfService {
         finish: error => {
           clearTimeout(timeout);
           this.pending.delete(pending);
+          if (this.rejection?.has(pending)) {
+            this.rejection = undefined;
+          }
           if (error) {
             // A failed replacement leaves its predecessor free to finish.
             refresh.previous = undefined;
@@ -726,7 +751,10 @@ export class USBRfService {
         }
         if (!pending.possibleSuccess) {
           this.missingResults.add(key);
-        } else if (refresh.progress) {
+        }
+        // Give explicit failures the full result window before trusting motion.
+        if (refresh.progress && (pending.possibleSuccess ||
+            (command === DRIVE_POS && refresh.moving && !pending.interrupted))) {
           pending.finish();
           return;
         }
@@ -738,8 +766,8 @@ export class USBRfService {
 
   private nextIndex(): number {
     const active = [...this.pending].filter(p => !p.interrupted);
-    return this.queue.findIndex(({device, command}) => command === undefined ||
-      !active.some(p => p.device === device && (command !== STOP || p.command === STOP)));
+    return this.queue.findIndex(({device, command}) => command === undefined || command === STOP ||
+      !active.some(p => p.device === device));
   }
 
   private async runQueue(): Promise<void> {
@@ -773,7 +801,7 @@ export class USBRfService {
             }
             const current = this.refreshes.get(device);
             const prior = this.reads.get(device);
-            this.reads.set(device, {owner: current, overlap: !!prior && prior.owner !== current});
+            this.reads.set(device, {owner: current, overlap: !!prior && prior.owner !== current, sentAt: Date.now()});
           }
           const xml = request.xml();
           const method = command === undefined ? "getValues" : "command.device";

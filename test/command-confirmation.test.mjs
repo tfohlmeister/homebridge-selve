@@ -237,7 +237,8 @@ test("only the moving motor is marked unavailable when travel checks run out", a
   assert.deepEqual(unavailable, [4]);
   assert.equal(g.reads.length, 8);
   await g.advance(180000);
-  assert.equal(g.reads.length, 8);
+  assert.deepEqual(g.reads, Array(14).fill(4));
+  assert.deepEqual(unavailable, [4]);
   assert.deepEqual(g.commands, [[4, 7]]);
 });
 
@@ -253,4 +254,26 @@ test("a missing result guards just the next reply even without progress", async 
   await g.advance(550);
   g.receive(commandResult([4], [], 7));
   await fresh;
+});
+
+for (const count of [12, 16, 64]) {
+  test(`all ${count} shutters in a large scene get a turn`, async t => {
+    const g = gateway(t, true);
+    const devices = Array.from({length: count}, (_, i) => i);
+    const results = Promise.allSettled(devices.map(id => g.usb.sendMovePosition(id, 0)));
+    await g.advance(count * 500);
+    assert.deepEqual(g.commands.map(([id]) => id), devices);
+    assert.ok((await results).every(r => r.status === "fulfilled"));
+  });
+}
+
+test("pressing Stop again does not wait for a lost Stop result", async t => {
+  const g = gateway(t);
+  const first = assert.rejects(g.usb.sendStop(4), /Superseded/);
+  await g.advance(1000);
+  const second = g.usb.sendStop(4);
+  await g.advance(600);
+  assert.deepEqual(g.commands, [[4, 0], [4, 0]]);
+  g.receive(commandResult([4], [], 0));
+  await Promise.all([first, second]);
 });

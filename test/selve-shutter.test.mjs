@@ -550,26 +550,24 @@ test("expiry covers a slow USB open while Stop still takes priority", async t =>
   assert.ok(!g.writes.includes(createMovePositionCommand(5, 80)));
 });
 
-test("a fresh write can confirm normally once both ambiguous results have arrived", async t => {
-  const g = await gateway(t);
-  const first = communicationFailure(g.stop.handleSetRequest(true));
-  await setImmediate();
-  g.response();
-  const next = communicationFailure(g.stop.handleSetRequest(true));
-  await g.advance(3500);
-  g.response();
-  g.receive(commandResult([4], [], 0));
-  await g.advance(500);
-  g.receive(commandResult([], [4], 0));
-  await g.advance(1500);
-  await Promise.all([first, next]);
-  const final = g.stop.handleSetRequest(true);
-  await setImmediate();
-  g.response();
-  g.receive(commandResult([4], [], 0));
-  await final;
-  assert.equal(g.writes.filter(xml => xml === createStopCommand(4)).length, 3);
-});
+for (const success of [true, false]) {
+  test(`repeated Stop takes the next serial slot and reports its own result, success=${success}`, async t => {
+    const g = await gateway(t);
+    const first = g.stop.handleSetRequest(true);
+    await g.advance(0);
+    g.response();
+    const next = g.stop.handleSetRequest(true).catch(error => error);
+    await g.advance(500);
+    assert.deepEqual(g.writes, [createStopCommand(4), createStopCommand(4)]);
+    await first;
+    g.response();
+    g.receive(success ? commandResult([4], [], 0) : commandResult([], [4], 0));
+    assert.equal(await next, success ? undefined : hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    assert.equal(g.warnings.length, success ? 0 : 1);
+    g.event(1, 53);
+    assert.deepEqual(await g.snapshot(), [53, 53, 2]);
+  });
+}
 
 test("a new slider after Stop is protected from the interrupted slider's late success", async t => {
   const g = await gateway(t);
@@ -691,14 +689,16 @@ test("a forty-second trip recovers without the last event and stops polling", as
   assert.equal(g.writes.length, count);
 });
 
-test("endless moving replies cannot restart polling after the travel limit", async t => {
+test("endless motion stays unavailable with only slow reads until a stopped event", async t => {
   const g = await gateway(t);
   await confirmedMove(g, 100);
   g.movingAt(78);
   await g.advance(180000);
   await communicationFailure(g.target.handleGetRequest());
-  assert.equal(g.writes.length, 9);
+  assert.equal(g.writes.length, 11);
   g.event(1, 100);
+  await g.advance(90000);
+  assert.equal(g.writes.length, 11);
   assert.deepEqual(await g.snapshot(), [100, 100, 2]);
 });
 
@@ -766,4 +766,149 @@ test("a genuine stop at the previous target is eventually accepted", async t => 
   g.settleAt(59);
   await g.advance(7000);
   assert.deepEqual(await g.snapshot(), [59, 59, 2]);
+});
+
+for (const answered of [true, false]) {
+  test(`a tile recovers after its checks run out, polls answered=${answered}`, async t => {
+    const g = await gateway(t);
+    if (answered) {
+      g.movingAt(52);
+    } else {
+      g.dropReplies();
+    }
+    await confirmedMove(g, 80);
+    await g.advance(100000);
+    await communicationFailure(g.target.handleGetRequest());
+    g.settleAt(80);
+    await g.advance(60000);
+    assert.deepEqual(await g.snapshot(), [80, 80, 2]);
+    const count = g.writes.length;
+    await g.advance(90000);
+    assert.equal(g.writes.length, count);
+    assert.deepEqual(g.writes.filter(xml => xml.includes("command.device")), [createMovePositionCommand(4, 80)]);
+  });
+}
+
+test("an unanswered read for one motor does not hide another motor's rejection", async t => {
+  const g = await gateway(t);
+  g.dropReplies();
+  await g.usb.requestUpdate(5);
+  await g.advance(60000);
+  let failed = false;
+  const move = communicationFailure(g.target.handleSetRequest(60)).then(() => { failed = true; });
+  await g.advance(50);
+  g.receive(syntaxFault);
+  await g.advance(100);
+  assert.equal(failed, true);
+  await move;
+  assert.match(g.warnings[0], /gateway rejected/);
+  await g.advance(350);
+  await confirmedMove(g, 62);
+});
+
+test("matching motion keeps the requested target when the result never arrives", async t => {
+  const g = await gateway(t);
+  g.dropReplies();
+  const move = g.target.handleSetRequest(80).catch(error => error);
+  await g.advance(450);
+  g.response();
+  g.event(2, 55, 80);
+  await g.advance(3000);
+  assert.equal(await move, undefined);
+  assert.equal(await g.target.handleGetRequest(), 80);
+});
+
+for (const action of ["Stop", "slider"]) {
+  test(`${action} replaces slow recovery without replay or stale feedback`, async t => {
+    const g = await gateway(t);
+    g.dropReplies();
+    await confirmedMove(g, 80);
+    await g.advance(64000);
+    await communicationFailure(g.target.handleGetRequest());
+    const stop = action === "Stop";
+    const write = stop ? g.stop.handleSetRequest(true) : g.target.handleSetRequest(35);
+    await g.advance(500);
+    g.receive(commandResult([4], [], stop ? 0 : 7));
+    await write;
+    g.reply(80);
+    assert.notEqual(g.target.value, 80);
+    const settled = stop ? 46 : 35;
+    g.settleAt(settled);
+    await g.advance(3000);
+    assert.deepEqual(await g.snapshot(), [settled, settled, 2]);
+    const count = g.writes.length;
+    await g.advance(120000);
+    assert.equal(g.writes.length, count);
+    assert.deepEqual(g.writes.filter(xml => xml.includes("command.device")),
+      [createMovePositionCommand(4, 80), stop ? createStopCommand(4) : createMovePositionCommand(4, 35)]);
+  });
+}
+
+for (const why of ["failure", "different target", "obstruction", "opposite direction", "stopped short"]) {
+  test(`a missing result cannot be confirmed after ${why}`, async t => {
+    const g = await gateway(t);
+    g.dropReplies();
+    const move = communicationFailure(g.target.handleSetRequest(80));
+    await g.advance(100);
+    g.response();
+    g.event(2, 55, 80);
+    await g.advance(400);
+    if (why === "failure") g.receive(commandResult([], [4], 7));
+    if (why === "different target") g.event(2, 56, 90);
+    if (why === "obstruction") g.event(2, 56, 80, 36);
+    if (why === "opposite direction") g.event(3, 56, 80);
+    if (why === "stopped short") g.event(1, 56);
+    await g.advance(3000);
+    await move;
+  });
+}
+
+for (const rejectFirst of [true, false]) {
+  test(`a delayed anonymous rejection is resolved by the other motor's result, first=${rejectFirst}`, async t => {
+    const g = await gateway(t);
+    const moves = [4, 5].map(device => g.usb.sendMovePosition(device, 80).catch(error => error));
+    await g.advance(550);
+    g.response(rejectFirst ? 0 : 1);
+    g.response(rejectFirst ? 1 : 0);
+    g.receive(commandResult([rejectFirst ? 5 : 4], [], 7));
+    await g.advance(3000);
+    const results = await Promise.all(moves);
+    assert.equal(results[rejectFirst ? 1 : 0], undefined);
+    assert.match(results[rejectFirst ? 0 : 1].message, /gateway rejected/);
+  });
+}
+
+test("Stop after a timeout accepts its own stopped poll without a final event", async t => {
+  const g = await gateway(t);
+  const first = communicationFailure(g.stop.handleSetRequest(true));
+  await g.advance(3500);
+  await first;
+  const next = g.stop.handleSetRequest(true);
+  await g.advance(200);
+  g.receive(commandResult([4], [], 0));
+  g.settleAt(62);
+  await g.advance(3000);
+  await next;
+  assert.deepEqual(await g.snapshot(), [62, 62, 2]);
+});
+
+test("an ambiguous rejection cannot override a combined motor result", async t => {
+  const g = await gateway(t);
+  const moves = Promise.all([4, 5].map(device => g.usb.sendMovePosition(device, 80)));
+  await g.advance(550);
+  g.response(0);
+  g.receive(commandResult([4, 5], [], 7));
+  await moves;
+});
+
+test("a slow recovery check is cancelled on shutdown", async t => {
+  const g = await gateway(t);
+  g.dropReplies();
+  await confirmedMove(g, 80);
+  await g.advance(40000);
+  await communicationFailure(g.target.handleGetRequest());
+  g.usb.shutdown();
+  const count = g.writes.length;
+  await g.advance(120000);
+  assert.equal(g.writes.length, count);
 });

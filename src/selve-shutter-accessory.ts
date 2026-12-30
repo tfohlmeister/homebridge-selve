@@ -90,8 +90,7 @@ export class SelveShutter {
       this.stateKnown = false;
       this.shutterService.updateCharacteristic(hap.Characteristic.CurrentPosition,
         new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE));
-      // Only a USB outage needs reconnect retries. A motor that exceeded
-      // its travel checks recovers on its next event or command.
+      // The USB service already owns the slow status checks for a single motor.
       if (device === undefined) {
         this.scheduleUpdate();
       }
@@ -200,7 +199,7 @@ export class SelveShutter {
         }
         this.log.info(`[${this.name}] Set to stop`);
         try {
-          await this.usbService.sendStop(this.device);
+          await this.usbService.sendStop(this.device).catch(ignoreSuperseded);
         } catch (error) {
           this.log.warn(`[${this.name}] Button command failed:`, String(error));
           throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
