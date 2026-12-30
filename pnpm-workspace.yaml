@@ -3,9 +3,10 @@ allowBuilds:
 
 overrides:
   # GHSA-g3hv-75wg-m249 is fixed only in minimatch 11, and GHSA-cf2h-pxjq-68xw,
-  # GHSA-c859-jr93-m5j4 and GHSA-hqmv-qgp3-jx75 require >=11.0.8. nodemon
-  # (dev-only) still declares ^10. Remove once it accepts ^11.
-  'nodemon>minimatch': ^11.0.10
+  # GHSA-c859-jr93-m5j4 and GHSA-hqmv-qgp3-jx75 require >=11.0.8.
+  # GHSA-p9q2-3w37-w9wr requires >=11.0.25. nodemon 3.1.14 (dev-only)
+  # declares ^10. Remove with the update to 3.1.15, which accepts ^11.
+  'nodemon>minimatch': ^11.0.25
 
 # braces <=3.0.3 has no patched release. It reaches the tree only through
 # nodemon > chokidar@3 (dev-only, `pnpm watch`), and the patterns it expands
