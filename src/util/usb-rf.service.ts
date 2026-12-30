@@ -20,7 +20,7 @@ const DRIVE_POS_2 = 5;
 const DRIVE_POS = 7;
 const COMMAND_TYPE = 1;
 const RESULT_TIMEOUT_MS = 3000;
-const MOVE_QUEUE_MS = 5000;
+const QUEUE_STALL_MS = 5000;
 const REFRESH_DELAYS_MS = [1000, 2000, 4000, 8000, 16000];
 // Only extend a trip still in motion, covering the 90 s ventilation window.
 const TRAVEL_DELAYS_MS = [15000, 20000, 25000];
@@ -63,6 +63,18 @@ interface Refresh {
   progress?: boolean;
   attempts: number;
   timer?: NodeJS.Timeout;
+}
+
+function nextRefreshDelay(refresh: Refresh): number | undefined {
+  if (refresh.recovering) {
+    return RECOVERY_DELAY_MS;
+  }
+  if (refresh.attempts < REFRESH_DELAYS_MS.length) {
+    return REFRESH_DELAYS_MS[refresh.attempts];
+  }
+  if (refresh.moving) {
+    return TRAVEL_DELAYS_MS[refresh.attempts - REFRESH_DELAYS_MS.length];
+  }
 }
 
 interface LastStop {
@@ -215,10 +227,11 @@ export class USBRfService {
   private readonly ventilation = new Map<number, Ventilation>();
   private connection: Connection | undefined;
   private readonly queue: Queued[] = [];
+  private lastCommandAt = -Infinity;
   private running = false;
   private readonly pending = new Set<Pending>();
-  private readonly missingResults = new Set<string>();
-  private missingResponse = false;
+  private readonly missingResults = new Map<string, number>();
+  private lateResponseUntil = 0;
   private rejection?: Set<Pending>;
   private readonly lastStop = new Map<number, LastStop>();
   private readonly refreshes = new Map<number, Refresh>();
@@ -303,7 +316,13 @@ export class USBRfService {
       if (!((success | failure) & bit)) {
         continue;
       }
-      const late = this.missingResults.delete(`${device}/${command}`);
+      const key = `${device}/${command}`;
+      const late = this.missingResults.get(key) ?? 0;
+      if (late > 1) {
+        this.missingResults.set(key, late - 1);
+      } else {
+        this.missingResults.delete(key);
+      }
       const pending = [...this.pending].find(p => p.device === device && p.command === command);
       if (!pending) {
         continue;
@@ -314,7 +333,7 @@ export class USBRfService {
       if (failure & bit) {
         pending.finish(new Error(`Selve command ${command} failed for device ${device}`));
       } else if (late) {
-        // No sequence number. A second success or fresh progress can disambiguate this one.
+        // No sequence number. Wait for the other results or fresh progress.
         pending.possibleSuccess = true;
       } else {
         pending.finish();
@@ -333,8 +352,8 @@ export class USBRfService {
 
   private handleResponse(accepted: boolean): void {
     // An unanswered write may still own this anonymous response.
-    if (this.missingResponse) {
-      this.missingResponse = false;
+    if (Date.now() < this.lateResponseUntil) {
+      this.lateResponseUntil = 0;
       return;
     }
     const unacknowledged = [...this.pending].filter(p => !p.acknowledged);
@@ -355,32 +374,26 @@ export class USBRfService {
     if (this.refreshes.get(device) !== refresh) {
       return;
     }
-    const delay = refresh.recovering ? RECOVERY_DELAY_MS : REFRESH_DELAYS_MS[refresh.attempts] ??
-      (refresh.moving ? TRAVEL_DELAYS_MS[refresh.attempts - REFRESH_DELAYS_MS.length] : undefined);
-    if (delay === undefined) {
-      // The final read still needs time to receive its asynchronous reply.
-      refresh.timer = setTimeout(() => {
-        // The last asynchronous reply may be the first indication of motion.
-        if (refresh.moving && refresh.attempts === REFRESH_DELAYS_MS.length) {
-          this.scheduleRefresh(device, refresh);
-          return;
+    const delay = nextRefreshDelay(refresh);
+    refresh.timer = setTimeout(async () => {
+      if (delay === undefined) {
+        // The last reply can still report first motion and extend the trip.
+        if (nextRefreshDelay(refresh) === undefined) {
+          refresh.recovering = true;
+          this.eventEmitter.emit("unavailable", device);
         }
-        refresh.recovering = true;
-        this.eventEmitter.emit("unavailable", device);
-        this.scheduleRefresh(device, refresh);
-      }, RESULT_TIMEOUT_MS);
-    } else {
-      refresh.timer = setTimeout(async () => {
+      } else {
         try {
           await this.enqueue({device, xml: () => createRequestUpdateCommand(device)}, refresh);
-          this.scheduleRefresh(device, refresh);
         } catch {
           if (this.refreshes.get(device) === refresh) {
             this.cancelRefresh(device);
           }
+          return;
         }
-      }, delay);
-    }
+      }
+      this.scheduleRefresh(device, refresh);
+    }, delay ?? RESULT_TIMEOUT_MS);
     refresh.timer.unref?.();
   }
 
@@ -413,7 +426,7 @@ export class USBRfService {
           return false;
         }
         refresh.progress = !fault && (refresh.command === STOP ||
-          (near(refresh.destination) && ((!refresh.moving && !poll) || refresh.progress)));
+          (near(refresh.destination) && (!refresh.moving || refresh.progress)));
         this.cancelRefresh(device);
       } else if (reading.status === CommeoStatusState.MOVING_UP || reading.status === CommeoStatusState.MOVING_DOWN) {
         refresh.moving = true;
@@ -424,6 +437,8 @@ export class USBRfService {
           refresh.progress = !fault && reading.target !== undefined && reading.target === refresh.destination &&
             (reading.status === CommeoStatusState.MOVING_UP ? reading.position > reading.target : reading.position < reading.target);
         }
+      } else {
+        refresh.progress = false;
       }
     }
     if (stopped) {
@@ -638,8 +653,22 @@ export class USBRfService {
     }
     this.lastStop.clear();
     this.missingResults.clear();
-    this.missingResponse = false;
+    this.lateResponseUntil = 0;
     this.reads.clear();
+  }
+
+  private expireOnStall(move: Queued): void {
+    // Measure lack of progress, not the size or expected duration of a scene.
+    const expire = () => {
+      const remaining = this.lastCommandAt + QUEUE_STALL_MS - Date.now();
+      if (remaining > 0) {
+        move.expiry = setTimeout(expire, remaining);
+        return;
+      }
+      this.queue.splice(this.queue.indexOf(move), 1);
+      move.reject(new Error(`Queued move expired for device ${move.device}`));
+    };
+    move.expiry = setTimeout(expire, QUEUE_STALL_MS);
   }
 
   private enqueue(request: Request, owner?: Refresh): Promise<void> {
@@ -667,38 +696,55 @@ export class USBRfService {
       const queued: Queued = {...request, resolve, reject, owner, queuedAt: performance.now()};
       const index = this.queue.findIndex(q => command === STOP ? q.command !== STOP :
         command !== undefined && q.command === undefined);
-      const ahead = index === -1 ? this.queue.length : index;
       if (command !== undefined && command !== STOP) {
-        // Allow for normal serial pacing in a scene, but still expire stalled writes.
-        queued.expiry = setTimeout(() => {
-          this.queue.splice(this.queue.indexOf(queued), 1);
-          reject(new Error(`Queued move expired for device ${device}`));
-        }, MOVE_QUEUE_MS + ahead * this.commandDelayMs);
+        this.expireOnStall(queued);
       }
-      this.queue.splice(ahead, 0, queued);
+      this.queue.splice(index === -1 ? this.queue.length : index, 0, queued);
       void this.runQueue();
     });
   }
 
-  private beginCommand(request: Queued, command: number): Promise<void> {
-    const {device, target} = request;
-    const key = `${device}/${command}`;
-    const calibration = this.ventilation.get(device);
+  private rememberMissing(pending: Pending, superseded = false): void {
+    if (!pending.acknowledged) {
+      this.lateResponseUntil = Date.now() + RESULT_TIMEOUT_MS;
+    }
+    const key = `${pending.device}/${pending.command}`;
+    // Count overlapping writes, but don't carry a backlog of lost replies across timeouts.
+    if (superseded) {
+      this.missingResults.set(key, (this.missingResults.get(key) ?? 0) + 1);
+    } else if (pending.possibleSuccess) {
+      this.missingResults.delete(key);
+    } else {
+      this.missingResults.set(key, 1);
+    }
+  }
+
+  private interruptPending(device: number, command: number): boolean {
+    let repeatedStop = false;
     // Stop has its own mask. Keep listening for the move until another
     // command with the same mask makes the two results indistinguishable.
     for (const previous of this.pending) {
       if (previous.device !== device) {
         continue;
       }
-      if (previous.command === STOP) {
-        previous.finish(new SupersededCommandError(`Superseded Stop for device ${device}`));
+      if (previous.command === command) {
+        repeatedStop = command === STOP;
+        this.rememberMissing(previous, true);
+        previous.finish(repeatedStop
+          ? new SupersededCommandError(`Superseded Stop for device ${device}`)
+          : new Error("Selve move interrupted by Stop"));
       } else if (command === STOP) {
         previous.interrupted = true;
-      } else if (previous.command === command) {
-        this.missingResults.add(key);
-        previous.finish(new Error("Selve move interrupted by Stop"));
       }
     }
+    return repeatedStop;
+  }
+
+  private beginCommand(request: Queued, command: number): Promise<void> {
+    const {device, target} = request;
+    const calibration = this.ventilation.get(device);
+    this.lastCommandAt = Date.now();
+    const repeatedStop = this.interruptPending(device, command);
     const prior = this.refreshes.get(device);
     this.cancelRefresh(device);
     const refresh: Refresh = {
@@ -746,15 +792,14 @@ export class USBRfService {
         },
       };
       const timeout = setTimeout(() => {
-        if (!pending.acknowledged) {
-          this.missingResponse = true;
-        }
-        if (!pending.possibleSuccess) {
-          this.missingResults.add(key);
-        }
+        this.rememberMissing(pending);
         // Give explicit failures the full result window before trusting motion.
-        if (refresh.progress && (pending.possibleSuccess ||
-            (command === DRIVE_POS && refresh.moving && !pending.interrupted))) {
+        // Overlapping Stops share the same intent. One RF success suffices
+        // if the replacement was acknowledged and no reading contradicts it.
+        const sharedStop = repeatedStop && pending.acknowledged && !refresh.moving && refresh.progress === undefined;
+        const confirmedRetry = pending.possibleSuccess && (refresh.progress || sharedStop);
+        const matchingMove = command === DRIVE_POS && refresh.moving && refresh.progress && !pending.interrupted;
+        if (confirmedRetry || matchingMove) {
           pending.finish();
           return;
         }

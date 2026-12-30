@@ -6,7 +6,7 @@ import { USBRfService, convertPositionToCommeo } from "../dist/util/usb-rf.servi
 import { Ventilation } from "../dist/util/ventilation.js";
 import { commandResult } from "./fixtures/command-result.mjs";
 
-function gateway(t, autoResult = false) {
+function gateway(t, autoResult = false, drainMs = 0) {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const commands = [], reads = [], states = [];
   const port = new EventEmitter();
@@ -14,7 +14,7 @@ function gateway(t, autoResult = false) {
   const ack = value => receive(`<methodResponse><array><string>selve.GW.command.device</string><int>${value}</int></array></methodResponse>`);
   port.open = done => { port.isOpen = true; done(); };
   port.close = done => { port.isOpen = false; done(); };
-  port.drain = done => done();
+  port.drain = done => drainMs ? globalThis.setTimeout(done, drainMs) : done();
   port.write = (xml, done) => {
     const [device, command] = Array.from(xml.matchAll(/<int>(\d+)<\/int>/g), m => Number(m[1]));
     if (command === undefined) {
@@ -256,12 +256,12 @@ test("a missing result guards just the next reply even without progress", async 
   await fresh;
 });
 
-for (const count of [12, 16, 64]) {
-  test(`all ${count} shutters in a large scene get a turn`, async t => {
-    const g = gateway(t, true);
+for (const [count, drainMs] of [[12, 0], [16, 0], [64, 0], [64, 100]]) {
+  test(`all ${count} shutters in a large scene get a turn with ${drainMs} ms drains`, async t => {
+    const g = gateway(t, true, drainMs);
     const devices = Array.from({length: count}, (_, i) => i);
     const results = Promise.allSettled(devices.map(id => g.usb.sendMovePosition(id, 0)));
-    await g.advance(count * 500);
+    await g.advance(count * (500 + drainMs));
     assert.deepEqual(g.commands.map(([id]) => id), devices);
     assert.ok((await results).every(r => r.status === "fulfilled"));
   });
@@ -275,5 +275,20 @@ test("pressing Stop again does not wait for a lost Stop result", async t => {
   await g.advance(600);
   assert.deepEqual(g.commands, [[4, 0], [4, 0]]);
   g.receive(commandResult([4], [], 0));
+  await g.advance(3000);
   await Promise.all([first, second]);
 });
+
+for (const [status, description] of [[2, "still moving"], [0, "unknown"]]) {
+  test(`one late success cannot confirm a repeated Stop when the motor state is ${description}`, async t => {
+    const g = gateway(t);
+    const first = assert.rejects(g.usb.sendStop(4), /Superseded/);
+    await g.advance(500);
+    const second = assert.rejects(g.usb.sendStop(4), /timeout/);
+    await g.advance(100);
+    g.receive(commandResult([4], [], 0));
+    g.status(status, 20000, 0, true);
+    await g.advance(3000);
+    await Promise.all([first, second]);
+  });
+}

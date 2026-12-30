@@ -533,21 +533,22 @@ test("rapid slider changes keep only the newest unsent target across a delayed f
   assert.deepEqual(g.writes, [createMovePositionCommand(4, 80), createMovePositionCommand(4, 20)]);
 });
 
-test("expiry covers a slow USB open while Stop still takes priority", async t => {
+test("a stalled USB open expires the entire scene but retains Stop", async t => {
   const g = await gateway(t);
   let open;
   g.port.emit("error", new Error("USB lost"));
   g.port.open = done => { open = () => { g.port.isOpen = true; done(); }; };
-  const expired = assert.rejects(g.usb.sendMovePosition(5, 80), /expir/i);
+  const expired = Promise.allSettled(Array.from({length: 16}, (_, id) => g.usb.sendMovePosition(id, 80)));
   await g.advance(8500);
   const stop = g.usb.sendStop(4);
   open();
   await setImmediate();
   g.receive(commandResult([4], [], 0));
-  await g.advance(5000);
-  await Promise.all([expired, stop]);
+  await g.advance(16000);
+  await stop;
+  for (const result of await expired) assert.match(result.reason.message, /expired/);
   assert.equal(g.writes[0], createStopCommand(4));
-  assert.ok(!g.writes.includes(createMovePositionCommand(5, 80)));
+  assert.deepEqual(g.writes.filter(xml => xml.includes("command.device")), [createStopCommand(4)]);
 });
 
 for (const success of [true, false]) {
@@ -562,12 +563,51 @@ for (const success of [true, false]) {
     await first;
     g.response();
     g.receive(success ? commandResult([4], [], 0) : commandResult([], [4], 0));
+    g.settleAt(53);
+    await g.advance(3000);
     assert.equal(await next, success ? undefined : hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     assert.equal(g.warnings.length, success ? 0 : 1);
-    g.event(1, 53);
     assert.deepEqual(await g.snapshot(), [53, 53, 2]);
   });
 }
+
+for (const presses of [2, 3]) {
+  test(`late successes cannot mask a failed Stop after ${presses} presses`, async t => {
+    const g = await gateway(t);
+    const previous = [];
+    for (let i = 1; i < presses; i++) {
+      previous.push(g.stop.handleSetRequest(true));
+      await g.advance(0);
+      g.response();
+      await g.advance(500);
+    }
+    const last = communicationFailure(g.stop.handleSetRequest(true));
+    await g.advance(0);
+    await Promise.all(previous);
+    g.response();
+    for (let i = 1; i < presses; i++) g.receive(commandResult([4], [], 0));
+    await g.advance(200);
+    g.receive(commandResult([], [4], 0));
+    await last;
+    assert.match(g.warnings[0], /command 0 failed/);
+  });
+}
+
+test("a delayed anonymous rejection of the first Stop cannot fail its replacement", async t => {
+  const g = await gateway(t);
+  const first = g.stop.handleSetRequest(true);
+  await g.advance(0);
+  const second = g.stop.handleSetRequest(true).catch(error => error);
+  await g.advance(500);
+  await first;
+  g.response(0);
+  g.response();
+  g.receive(commandResult([4], [], 0));
+  g.event(1, 55);
+  await g.advance(3000);
+  assert.equal(await second, undefined);
+  assert.deepEqual(await g.snapshot(), [55, 55, 2]);
+});
 
 test("a new slider after Stop is protected from the interrupted slider's late success", async t => {
   const g = await gateway(t);
@@ -715,6 +755,19 @@ test("a late anonymous rejection cannot fail another motor's acknowledged move",
   assert.equal(await next, undefined);
 });
 
+test("a missing acknowledgement cannot hide a genuine rejection a minute later", async t => {
+  const g = await gateway(t);
+  const first = assert.rejects(g.usb.sendMovePosition(4, 75), /timeout/);
+  await g.advance(60000);
+  await first;
+  const next = communicationFailure(g.target.handleSetRequest(70));
+  await g.advance(100);
+  g.response(0);
+  await g.advance(3000);
+  await next;
+  assert.match(g.warnings[0], /gateway rejected/);
+});
+
 for (const success of [true, false]) {
   test(`Stop leaves the preceding move's result intact, success=${success}`, async t => {
     const g = await gateway(t);
@@ -816,6 +869,24 @@ test("matching motion keeps the requested target when the result never arrives",
   await g.advance(3000);
   assert.equal(await move, undefined);
   assert.equal(await g.target.handleGetRequest(), 80);
+});
+
+test("a stopped poll confirms an identical retry after a lost result", async t => {
+  const g = await gateway(t);
+  g.settleAt(80);
+  const first = g.target.handleSetRequest(80);
+  await g.advance(100);
+  g.response();
+  g.event(2, 56, 80);
+  await g.advance(3000);
+  await first;
+  const again = g.target.handleSetRequest(80).catch(error => error);
+  await g.advance(500);
+  g.response();
+  g.receive(commandResult([4], [], 7));
+  await g.advance(3000);
+  assert.equal(await again, undefined);
+  assert.deepEqual(await g.snapshot(), [80, 80, 2]);
 });
 
 for (const action of ["Stop", "slider"]) {
