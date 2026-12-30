@@ -7,15 +7,68 @@ import {
   CommeoStatusState,
   HomebridgeStatusState,
 } from "../data/commeo-state.js";
-import { COMMEO_MAX_POSITION, VENTILATION_PRESET, type MotorReading, type Ventilation } from "./ventilation.js";
+import { COMMEO_MAX_POSITION, STOP_TOLERANCE, VENTILATION_PRESET, isIntermediate, type MotorReading, type Ventilation } from "./ventilation.js";
 
 const COMMEO_TIMEOUT = 10000;
 const COMMEO_COMMAND_DELAY = 500;
 const TRACE_ENTRIES = 12;
 const TRACE_INTERVAL_MS = 30000;
 const FAULT_REPORTS_PER_INTERVAL = 5;
+const STOP = 0;
 const DRIVE_POS_1 = 3;
+const DRIVE_POS_2 = 5;
+const DRIVE_POS = 7;
 const COMMAND_TYPE = 1;
+const RESULT_TIMEOUT_MS = 3000;
+const MOVE_QUEUE_MS = 5000;
+const REFRESH_DELAYS_MS = [1000, 2000, 4000, 8000, 16000];
+// Only extend a trip still in motion, covering the 90 s ventilation window.
+const TRAVEL_DELAYS_MS = [15000, 20000, 25000];
+
+export class SupersededCommandError extends Error {}
+
+interface Request {
+  device: number;
+  command?: number;
+  target?: number;
+  xml: () => string;
+}
+
+interface Queued extends Request {
+  queuedAt: number;
+  resolve: () => void;
+  reject: (error: Error) => void;
+  owner?: Refresh;
+  expiry?: NodeJS.Timeout;
+}
+
+interface Pending {
+  device: number;
+  command: number;
+  acknowledged: boolean;
+  possibleSuccess: boolean;
+  interrupted?: boolean;
+  finish: (error?: Error) => void;
+}
+
+interface Refresh {
+  command: number;
+  destination?: number;
+  start?: number;
+  previous?: number;
+  afterStop?: boolean;
+  moving?: boolean;
+  progress?: boolean;
+  attempts: number;
+  timer?: NodeJS.Timeout;
+}
+
+interface LastStop {
+  position: number;
+  displaced?: number;
+  until: number;
+  checking?: boolean;
+}
 
 type SerialPortLike = Pick<SerialPort, "isOpen" | "open" | "close" | "on" | "removeListener" | "write" | "drain">;
 
@@ -159,7 +212,14 @@ export class USBRfService {
   public readonly eventEmitter = new events.EventEmitter().setMaxListeners(64);
   private readonly ventilation = new Map<number, Ventilation>();
   private connection: Connection | undefined;
-  private commandQueue: Promise<void> = Promise.resolve();
+  private readonly queue: Queued[] = [];
+  private running = false;
+  private readonly pending = new Set<Pending>();
+  private readonly missingResults = new Set<string>();
+  private missingResponse = false;
+  private readonly lastStop = new Map<number, LastStop>();
+  private readonly refreshes = new Map<number, Refresh>();
+  private readonly reads = new Map<number, {owner?: Refresh; overlap: boolean}>();
   private rejectCommand: ((error: Error) => void) | undefined;
   private readonly trace: string[] = [];
   private nextTraceAt = 0;
@@ -218,7 +278,11 @@ export class USBRfService {
 
   private handleCommandResult(result?: { int?: unknown; base64?: unknown }): void {
     const fields = result?.int;
-    if (!Array.isArray(fields) || fields[0] !== String(DRIVE_POS_1) || fields[1] !== String(COMMAND_TYPE)) {
+    if (!Array.isArray(fields) || fields[1] !== String(COMMAND_TYPE)) {
+      return;
+    }
+    const command = Number(fields[0]);
+    if (String(command) !== fields[0]) {
       return;
     }
     // Selve §9.5 reports separate success and failure masks, starting at device 0.
@@ -227,25 +291,148 @@ export class USBRfService {
     const failure = deviceMask(masks[1]);
     if (fields.length !== 3 || masks.length !== 2 || success === undefined || failure === undefined ||
         (success & failure) !== 0n || (success | failure) === 0n || fields[2] !== (failure === 0n ? "1" : "0")) {
-      this.cancelLearning();
-      this.log.warn("Cannot identify motors in Selve Position 1 result");
+      this.log.warn("Cannot identify motors in Selve command result");
       return;
     }
-    for (const [device, calibration] of this.ventilation) {
+    this.record(`result command=${command} success=0x${success.toString(16)} failure=0x${failure.toString(16)}`);
+    for (let device = 0; device < 64; device++) {
       const bit = 1n << BigInt(device);
+      if (!((success | failure) & bit)) {
+        continue;
+      }
+      const late = this.missingResults.delete(`${device}/${command}`);
+      const pending = [...this.pending].find(p => p.device === device && p.command === command);
+      if (!pending) {
+        continue;
+      }
       if (failure & bit) {
-        calibration.cancel();
-        this.log.warn(`Selve Position 1 failed for device ${device}`);
-      } else if (success & bit) {
-        const stopped = calibration.confirm();
-        if (stopped) {
-          // A result can arrive after the final position event. Refresh Home now.
-          const state = stateFromReading(stopped);
-          state.CurrentPosition = calibration.toHome(stopped.position, stopped.status) ?? state.CurrentPosition;
-          this.eventEmitter.emit(String(device), state);
+        pending.finish(new Error(`Selve command ${command} failed for device ${device}`));
+      } else if (late) {
+        // No sequence number. A second success or fresh progress can disambiguate this one.
+        pending.possibleSuccess = true;
+      } else {
+        pending.finish();
+      }
+    }
+  }
+
+  private handleResponse(accepted: boolean): void {
+    // An unanswered write may still own this anonymous response.
+    if (this.missingResponse) {
+      this.missingResponse = false;
+      return;
+    }
+    const unacknowledged = [...this.pending].filter(p => !p.acknowledged);
+    if (unacknowledged.length === 1) {
+      const pending = unacknowledged[0];
+      if (accepted) {
+        pending.acknowledged = true;
+      } else {
+        pending.finish(new Error(`Selve gateway rejected command for device ${pending.device}`));
+      }
+    }
+  }
+
+  private cancelRefresh(device: number): void {
+    clearTimeout(this.refreshes.get(device)?.timer);
+    this.refreshes.delete(device);
+  }
+
+  private scheduleRefresh(device: number, refresh: Refresh): void {
+    if (this.refreshes.get(device) !== refresh) {
+      return;
+    }
+    const delay = REFRESH_DELAYS_MS[refresh.attempts] ??
+      (refresh.moving ? TRAVEL_DELAYS_MS[refresh.attempts - REFRESH_DELAYS_MS.length] : undefined);
+    if (delay === undefined) {
+      // The final read still needs time to receive its asynchronous reply.
+      refresh.timer = setTimeout(() => {
+        // The last asynchronous reply may be the first indication of motion.
+        if (refresh.moving && refresh.attempts === REFRESH_DELAYS_MS.length) {
+          this.scheduleRefresh(device, refresh);
+          return;
+        }
+        this.cancelRefresh(device);
+        if (refresh.moving) {
+          this.eventEmitter.emit("unavailable", device);
+        }
+      }, RESULT_TIMEOUT_MS);
+    } else {
+      refresh.timer = setTimeout(async () => {
+        try {
+          await this.enqueue({device, xml: () => createRequestUpdateCommand(device)}, refresh);
+          this.scheduleRefresh(device, refresh);
+        } catch {
+          if (this.refreshes.get(device) === refresh) {
+            this.cancelRefresh(device);
+          }
+        }
+      }, delay);
+    }
+    refresh.timer.unref?.();
+  }
+
+  private acceptReading({device: id, reading, state}: ParsedCommeoStateMessage, poll: boolean): boolean {
+    const device = Number(id);
+    const stopped = reading.status === CommeoStatusState.STOPPED;
+    const refresh = this.refreshes.get(device);
+    const last = this.lastStop.get(device);
+    const near = (raw?: number) => raw !== undefined && Math.abs(reading.position - raw) <= STOP_TOLERANCE;
+    const fault = state.ObstructionDetected;
+    if (poll) {
+      const read = this.reads.get(device);
+      this.reads.delete(device);
+      // Without a request ID either reply could be the old one. Let the next
+      // poll settle the position, but always surface a reported fault.
+      if ((!read || read.owner !== refresh || read.overlap) && !fault) {
+        return false;
+      }
+    }
+    if (refresh) {
+      if (stopped) {
+        const preset = refresh.command === DRIVE_POS_1 || refresh.command === DRIVE_POS_2;
+        const cached = refresh.command !== STOP &&
+          ((near(refresh.start) && (poll || !refresh.moving)) || (poll && preset && refresh.start === undefined));
+        const displaced = near(refresh.previous) || (refresh.afterStop && !poll && !refresh.moving);
+        if (!fault && refresh.attempts < 3 && !near(refresh.destination) && (cached || displaced)) {
+          return false;
+        }
+        refresh.progress = !fault && (!poll || refresh.progress) && (refresh.command === STOP || near(refresh.destination));
+        this.cancelRefresh(device);
+      } else if (reading.status === CommeoStatusState.MOVING_UP || reading.status === CommeoStatusState.MOVING_DOWN) {
+        refresh.moving = true;
+        if (refresh.command === DRIVE_POS_1 || refresh.command === DRIVE_POS_2) {
+          refresh.destination = reading.target;
+          refresh.progress = !fault && isIntermediate(reading.target);
+        } else if (refresh.command === DRIVE_POS && reading.target === refresh.destination) {
+          refresh.progress = !fault;
         }
       }
     }
+    if (stopped) {
+      // The old stop can arrive even after the new final event. Check once
+      // on conflict. Real remote movement clears this guard immediately.
+      if (!refresh && !fault && last && Date.now() < last.until) {
+        if (near(last.position)) {
+          return true;
+        }
+        if (!poll && near(last.displaced)) {
+          if (!last.checking) {
+            last.checking = true;
+            void this.requestUpdate(device).catch(() => undefined);
+          }
+          return false;
+        }
+      }
+      this.lastStop.set(device, {
+        position: reading.position,
+        displaced: refresh?.previous ?? (refresh?.command === DRIVE_POS ? refresh.start : undefined),
+        until: Date.now() + RESULT_TIMEOUT_MS,
+      });
+    } else {
+      this.lastStop.delete(device);
+    }
+    return true;
   }
 
   private handleData(connection: Connection, data: Buffer): void {
@@ -267,7 +454,9 @@ export class USBRfService {
         }
         const message = parser.parse(input);
         if (message.methodResponse?.fault) {
-          this.cancelLearning();
+          if (!this.reads.size) {
+            this.handleResponse(false);
+          }
           this.reportFault(message.methodResponse.fault);
           continue;
         }
@@ -275,18 +464,10 @@ export class USBRfService {
         const call = message.methodCall;
         if (response?.string === "selve.GW.command.device" && ["0", "1"].includes(response.int)) {
           this.record(`command.device response=${response.int}`);
-          if (response.int === "1") {
-            continue;
-          }
-          this.cancelLearning();
-          this.log.warn("Selve gateway reported a failed command");
+          this.handleResponse(response.int === "1");
           continue;
         }
         if (call?.methodName === "selve.GW.command.result") {
-          const [success, failure] = toArray(call.array?.base64).map(deviceMask);
-          if (success !== undefined && failure !== undefined) {
-            this.record(`result command=${Number(call.array.int?.[0])} success=0x${success.toString(16)} failure=0x${failure.toString(16)}`);
-          }
           this.handleCommandResult(call.array);
           continue;
         }
@@ -296,6 +477,9 @@ export class USBRfService {
           this.outageReported = false;
           if (response) {
             this.record(`getValues response=${parsed.device}`);
+          }
+          if (!this.acceptReading(parsed, !!response)) {
+            continue;
           }
           const calibration = this.ventilation.get(Number(parsed.device));
           if (calibration) {
@@ -362,6 +546,7 @@ export class USBRfService {
         this.trace.length = 0;
         this.reportOutage(error);
         this.cancelLearning();
+        this.cancelRequests(error);
         this.rejectCommand?.(error);
         this.eventEmitter.emit("unavailable");
       }
@@ -418,15 +603,203 @@ export class USBRfService {
     return connection;
   }
 
-  private writeSerial(commandXml: () => string): Promise<void> {
-    const queuedAt = performance.now();
-    const command = this.commandQueue.then(() => this.writeSerialNow(commandXml, queuedAt));
-    this.commandQueue = command.catch(() => undefined).then(() =>
-      this.stopped ? undefined : new Promise<void>((resolve) => setTimeout(resolve, this.commandDelayMs)));
-    return command;
+  public hasQueuedSlider(device: number): boolean {
+    return this.queue.some(q => q.device === device && q.target !== undefined);
   }
 
-  private writeSerialNow(commandXml: () => string, queuedAt: number): Promise<void> {
+  private cancelRequests(error: Error): void {
+    for (const queued of this.queue.splice(0)) {
+      clearTimeout(queued.expiry);
+      queued.reject(error);
+    }
+    for (const pending of this.pending) {
+      pending.finish(error);
+    }
+    for (const device of this.refreshes.keys()) {
+      this.cancelRefresh(device);
+    }
+    this.lastStop.clear();
+    this.missingResults.clear();
+    this.missingResponse = false;
+    this.reads.clear();
+  }
+
+  private enqueue(request: Request, owner?: Refresh): Promise<void> {
+    if (this.stopped) {
+      return Promise.reject(new Error("Selve USB service has shut down"));
+    }
+    const {device, command} = request;
+    if (command !== undefined) {
+      if (command === STOP) {
+        this.eventEmitter.emit("stop", device);
+      }
+      if ([...this.pending].some(p => p.device === device && p.command === DRIVE_POS_1)) {
+        this.ventilation.get(device)?.cancel();
+      }
+      for (const queued of [...this.queue]) {
+        if (queued.device === device && queued.command !== undefined && queued.command !== STOP &&
+            (command === STOP || (request.target !== undefined && queued.target !== undefined))) {
+          this.queue.splice(this.queue.indexOf(queued), 1);
+          clearTimeout(queued.expiry);
+          queued.reject(new SupersededCommandError(`Superseded move for device ${device}`));
+        }
+      }
+    }
+    return new Promise((resolve, reject) => {
+      const queued: Queued = {...request, resolve, reject, owner, queuedAt: performance.now()};
+      if (command !== undefined && command !== STOP) {
+        queued.expiry = setTimeout(() => {
+          this.queue.splice(this.queue.indexOf(queued), 1);
+          reject(new Error(`Queued move expired for device ${device}`));
+        }, MOVE_QUEUE_MS);
+      }
+      const index = this.queue.findIndex(q => command === STOP ? q.command !== STOP :
+        command !== undefined && q.command === undefined);
+      this.queue.splice(index === -1 ? this.queue.length : index, 0, queued);
+      void this.runQueue();
+    });
+  }
+
+  private beginCommand(request: Queued, command: number): Promise<void> {
+    const {device, target} = request;
+    const key = `${device}/${command}`;
+    const calibration = this.ventilation.get(device);
+    // Stop has its own mask. Keep listening for the move until another
+    // command with the same mask makes the two results indistinguishable.
+    for (const previous of this.pending) {
+      if (previous.device !== device) {
+        continue;
+      }
+      if (command === STOP) {
+        previous.interrupted = true;
+      } else if (previous.command === command) {
+        this.missingResults.add(key);
+        previous.finish(new Error("Selve move interrupted by Stop"));
+      }
+    }
+    const prior = this.refreshes.get(device);
+    this.cancelRefresh(device);
+    const refresh: Refresh = {
+      command, attempts: 0, start: this.lastStop.get(device)?.position,
+      previous: prior?.destination, afterStop: prior?.command === STOP,
+      destination: command === DRIVE_POS && target !== undefined
+        ? convertPositionToCommeo(calibration?.toMotorPercent(target) ?? target) : undefined,
+    };
+    this.refreshes.set(device, refresh);
+    this.scheduleRefresh(device, refresh);
+    if (command === STOP) {
+      calibration?.cancel();
+    } else {
+      calibration?.beginMove(command === DRIVE_POS_1);
+    }
+    return new Promise((resolve, reject) => {
+      const pending: Pending = {
+        device, command, acknowledged: false, possibleSuccess: false,
+        finish: error => {
+          clearTimeout(timeout);
+          this.pending.delete(pending);
+          if (error) {
+            // A failed replacement leaves its predecessor free to finish.
+            refresh.previous = undefined;
+            refresh.afterStop = false;
+            if (!pending.interrupted) {
+              calibration?.cancel();
+            }
+            reject(error);
+          } else {
+            if (command === DRIVE_POS_1 && calibration && !pending.interrupted) {
+              const stopped = calibration.confirm(this.lastStop.get(device)?.position, REFRESH_DELAYS_MS[0]);
+              if (stopped) {
+                const state = stateFromReading(stopped);
+                state.CurrentPosition = calibration.toHome(stopped.position, stopped.status) ?? state.CurrentPosition;
+                this.eventEmitter.emit(String(device), state);
+              }
+            }
+            resolve();
+          }
+          void this.runQueue();
+        },
+      };
+      const timeout = setTimeout(() => {
+        if (!pending.acknowledged) {
+          this.missingResponse = true;
+        }
+        if (!pending.possibleSuccess) {
+          this.missingResults.add(key);
+        } else if (refresh.progress) {
+          pending.finish();
+          return;
+        }
+        pending.finish(new Error(`Selve gateway result timeout for device ${device}`));
+      }, RESULT_TIMEOUT_MS);
+      this.pending.add(pending);
+    });
+  }
+
+  private nextIndex(): number {
+    const active = [...this.pending].filter(p => !p.interrupted);
+    return this.queue.findIndex(({device, command}) => command === undefined ||
+      !active.some(p => p.device === device && (command !== STOP || p.command === STOP)));
+  }
+
+  private async runQueue(): Promise<void> {
+    if (this.running) {
+      return;
+    }
+    this.running = true;
+    while (this.nextIndex() >= 0) {
+      let request: Queued | undefined;
+      let result: Promise<void> | undefined;
+      try {
+        await this.writeSerialNow(() => {
+          // Choose at write time so Stop and expiry apply during USB open too.
+          const index = this.nextIndex();
+          if (index < 0) {
+            return;
+          }
+          [request] = this.queue.splice(index, 1);
+          clearTimeout(request.expiry);
+          const {device, command, owner} = request;
+          if (command !== undefined) {
+            result = this.beginCommand(request, command);
+            void result.catch(() => undefined);
+          } else if (owner && this.refreshes.get(device) !== owner) {
+            request.resolve();
+            request = undefined;
+            return;
+          } else {
+            if (owner) {
+              owner.attempts++;
+            }
+            const current = this.refreshes.get(device);
+            const prior = this.reads.get(device);
+            this.reads.set(device, {owner: current, overlap: !!prior && prior.owner !== current});
+          }
+          const xml = request.xml();
+          const method = command === undefined ? "getValues" : "command.device";
+          const args = Array.from(xml.matchAll(/<int>(\d+)<\/int>/g), match => match[1]).join(",");
+          this.record(`write ${method}(${args}) ${Buffer.byteLength(xml)}B queued=${Math.round(performance.now() - request.queuedAt)}ms`);
+          return xml;
+        });
+        // Drain gates USB writes. RF results gate only the corresponding motor.
+        if (request && result) {
+          void result.then(request.resolve, request.reject);
+        } else {
+          request?.resolve();
+        }
+      } catch (error) {
+        const failed = request ?? this.queue.shift();
+        clearTimeout(failed?.expiry);
+        failed?.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+      if (!this.stopped && request) {
+        await new Promise(resolve => setTimeout(resolve, this.commandDelayMs));
+      }
+    }
+    this.running = false;
+  }
+
+  private writeSerialNow(commandXml: () => string | undefined): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false;
       let connection: Connection | undefined;
@@ -466,9 +839,10 @@ export class USBRfService {
           }
           phase = "writing to the port";
           const xml = commandXml();
-          const method = xml.includes("command.device") ? "command.device" : "getValues";
-          const args = Array.from(xml.matchAll(/<int>(\d+)<\/int>/g), match => match[1]).join(",");
-          this.record(`write ${method}(${args}) ${Buffer.byteLength(xml)}B queued=${Math.round(performance.now() - queuedAt)}ms`);
+          if (!xml) {
+            finish();
+            return;
+          }
           current.port.write(xml, (error?: Error | null) => {
             if (settled) {
               return;
@@ -496,6 +870,7 @@ export class USBRfService {
     this.stopped = true;
     this.eventEmitter.emit("shutdown");
     const error = new Error("Selve USB service has shut down");
+    this.cancelRequests(error);
     this.rejectCommand?.(error);
     if (this.connection) {
       this.invalidate(this.connection, error);
@@ -508,32 +883,26 @@ export class USBRfService {
   ): Promise<void> {
     const calibration = this.ventilation.get(device);
     if (calibration && targetPos === calibration.percent) {
-      return this.sendMoveIntermediatePosition(device, VENTILATION_PRESET);
+      return this.enqueue({device, command: DRIVE_POS_1, target: targetPos, xml: () => createMoveIntermediatePositionCommand(device, VENTILATION_PRESET)});
     }
-    return this.writeSerial(() => {
-      calibration?.beginMove(false);
-      return createMovePositionCommand(device, calibration?.toMotorPercent(targetPos) ?? targetPos);
+    return this.enqueue({
+      device, command: DRIVE_POS, target: targetPos,
+      xml: () => createMovePositionCommand(device, calibration?.toMotorPercent(targetPos) ?? targetPos),
     });
   }
 
   public sendStop(device: number): Promise<void> {
-    return this.writeSerial(() => {
-      this.ventilation.get(device)?.cancel();
-      return createStopCommand(device);
-    });
+    return this.enqueue({device, command: STOP, xml: () => createStopCommand(device)});
   }
 
-  public sendMoveIntermediatePosition(
-    device: number,
-    pos: 1 | 2
-  ): Promise<void> {
-    return this.writeSerial(() => {
-      this.ventilation.get(device)?.beginMove(pos === VENTILATION_PRESET);
-      return createMoveIntermediatePositionCommand(device, pos);
+  public sendMoveIntermediatePosition(device: number, pos: 1 | 2): Promise<void> {
+    return this.enqueue({
+      device, command: pos === 1 ? DRIVE_POS_1 : DRIVE_POS_2,
+      xml: () => createMoveIntermediatePositionCommand(device, pos),
     });
   }
 
   public requestUpdate(device: number): Promise<void> {
-    return this.writeSerial(() => createRequestUpdateCommand(device));
+    return this.enqueue({device, xml: () => createRequestUpdateCommand(device)});
   }
 }

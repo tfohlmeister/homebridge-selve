@@ -7,7 +7,13 @@ import {
 } from "homebridge";
 import { CommeoState, HomebridgeStatusState } from "./data/commeo-state.js";
 import { SelveAcessoryConfig } from "./data/selve-accessory-config.js";
-import { USBRfService } from "./util/usb-rf.service.js";
+import { SupersededCommandError, USBRfService } from "./util/usb-rf.service.js";
+
+function ignoreSuperseded(error: unknown): void {
+  if (!(error instanceof SupersededCommandError)) {
+    throw error;
+  }
+}
 
 export class SelveShutter {
   private readonly log: Logging;
@@ -23,6 +29,7 @@ export class SelveShutter {
   private state: CommeoState;
   private services: Array<Service>;
   private targetPosition = 100;
+  private confirmedTarget = 100;
   private stateKnown = false;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private retryDelayMs = 1000;
@@ -76,11 +83,25 @@ export class SelveShutter {
         throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
       }
     };
-    this.usbService.eventEmitter.on("unavailable", () => {
+    this.usbService.eventEmitter.on("unavailable", (device?: number) => {
+      if (device !== undefined && device !== this.device) {
+        return;
+      }
       this.stateKnown = false;
       this.shutterService.updateCharacteristic(hap.Characteristic.CurrentPosition,
         new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE));
-      this.scheduleUpdate();
+      // Only a USB outage needs reconnect retries. A motor that exceeded
+      // its travel checks recovers on its next event or command.
+      if (device === undefined) {
+        this.scheduleUpdate();
+      }
+    });
+    this.usbService.eventEmitter.on("stop", (device: number) => {
+      if (device === this.device) {
+        this.targetRevision++;
+        this.confirmedTarget = this.targetPosition = this.state.CurrentPosition;
+        this.shutterService.getCharacteristic(hap.Characteristic.TargetPosition).updateValue(this.targetPosition);
+      }
     });
     this.usbService.eventEmitter.once("shutdown", () => {
       this.stopped = true;
@@ -91,19 +112,31 @@ export class SelveShutter {
       .getCharacteristic(hap.Characteristic.CurrentPosition)
       .onGet(() => { requireState(); return this.state.CurrentPosition; });
 
-    this.shutterService
-      .getCharacteristic(hap.Characteristic.TargetPosition)
+    const target = this.shutterService.getCharacteristic(hap.Characteristic.TargetPosition);
+    const syncTarget = () => {
+      // HAP caches successful writes even while onGet reports No Response.
+      if (!this.stopped && target.value !== this.targetPosition) {
+        target.updateValue(this.targetPosition);
+      }
+    };
+    target
       .onGet(() => { requireState(); return this.targetPosition; })
       .onSet(async (newPosition: CharacteristicValue) => {
         this.log.info(`[${this.name}] Set new target position to ${newPosition}`);
-        const previousTarget = this.targetPosition;
         const revision = ++this.targetRevision;
         this.targetPosition = Number(newPosition);
         try {
-          await this.usbService.sendMovePosition(this.device, this.targetPosition);
+          await this.usbService.sendMovePosition(this.device, this.targetPosition).catch(ignoreSuperseded);
+          if (revision === this.targetRevision) {
+            this.confirmedTarget = this.targetPosition;
+          } else {
+            // HAP caches even a superseded write after onSet returns.
+            setImmediate(syncTarget);
+          }
         } catch (error) {
           if (this.targetRevision === revision) {
-            this.targetPosition = previousTarget;
+            this.targetPosition = this.confirmedTarget;
+            syncTarget();
           }
           this.log.warn(`[${this.name}] Move failed:`, String(error));
           throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
@@ -127,7 +160,7 @@ export class SelveShutter {
         }
         this.log.info(`[${this.name}] Set to move to intermediate position 1`);
         try {
-          await this.usbService.sendMoveIntermediatePosition(this.device, 1);
+          await this.usbService.sendMoveIntermediatePosition(this.device, 1).catch(ignoreSuperseded);
         } catch (error) {
           this.log.warn(`[${this.name}] Button command failed:`, String(error));
           throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
@@ -147,7 +180,7 @@ export class SelveShutter {
         }
         this.log.info(`[${this.name}] Set to move to intermediate position 2`);
         try {
-          await this.usbService.sendMoveIntermediatePosition(this.device, 2);
+          await this.usbService.sendMoveIntermediatePosition(this.device, 2).catch(ignoreSuperseded);
         } catch (error) {
           this.log.warn(`[${this.name}] Button command failed:`, String(error));
           throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
@@ -196,13 +229,14 @@ export class SelveShutter {
         .getCharacteristic(hap.Characteristic.ObstructionDetected)
         .updateValue(this.state.ObstructionDetected);
 
+      const sliderQueued = this.usbService.hasQueuedSlider(this.device);
       const wasMovedFromExternal =
         (this.state.PositionState === HomebridgeStatusState.INCREASING &&
           this.targetPosition <= this.state.CurrentPosition) ||
         (this.state.PositionState === HomebridgeStatusState.DECREASING &&
           this.targetPosition >= this.state.CurrentPosition);
 
-      if (wasMovedFromExternal) {
+      if (wasMovedFromExternal && !sliderQueued) {
         // Offset the current position so Home shows movement triggered by another remote.
         if (this.state.PositionState === HomebridgeStatusState.INCREASING) {
           this.shutterService
@@ -222,6 +256,10 @@ export class SelveShutter {
           .updateValue(this.state.CurrentPosition);
       }
       if (this.state.PositionState === HomebridgeStatusState.STOPPED) {
+        this.confirmedTarget = this.state.CurrentPosition;
+        if (sliderQueued) {
+          return;
+        }
         this.targetRevision++;
         this.targetPosition = this.state.CurrentPosition;
         this.shutterService

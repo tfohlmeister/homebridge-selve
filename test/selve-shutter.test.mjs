@@ -7,7 +7,10 @@ import process from "node:process";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { SelveShutter } from "../dist/selve-shutter-accessory.js";
-import { USBRfService } from "../dist/util/usb-rf.service.js";
+import { commandResult } from "./fixtures/command-result.mjs";
+import {
+  USBRfService, convertPositionToCommeo, createMovePositionCommand, createRequestUpdateCommand, createStopCommand,
+} from "../dist/util/usb-rf.service.js";
 
 // Use the HAP implementation belonging to the Homebridge version under test.
 const require = createRequire(import.meta.url);
@@ -22,6 +25,7 @@ function setup(options = {}) {
   const calls = [];
   const usb = {
     eventEmitter: new EventEmitter(),
+    hasQueuedSlider() { return false; },
     async requestUpdate(device) { calls.push(["update", device]); },
     async sendMovePosition(...args) { calls.push(["move", ...args]); },
     async sendStop(device) { calls.push(["stop", device]); },
@@ -299,3 +303,467 @@ for (const failure of ["disconnect", "write timeout"]) {
     } finally { usb.shutdown(); }
   });
 }
+
+// Keep USB drain, gateway acceptance, command results and motor reports independent.
+async function gateway(t, options = {}) {
+  t.mock.timers.enable({apis: ["setTimeout", "Date"]});
+  const writes = [];
+  const port = new EventEmitter();
+  const receive = xml => port.emit("data", xml);
+  let position = 50;
+  let status = 1;
+  const values = (status, percent, destination = 100, flags = 32) =>
+    [4, status, convertPositionToCommeo(percent), convertPositionToCommeo(destination), flags, 0]
+      .map(n => `<int>${n}</int>`).join("");
+  port.open = done => { port.isOpen = true; done(); };
+  port.close = done => { port.isOpen = false; done(); };
+  port.drain = done => done();
+  port.write = (xml, done) => {
+    writes.push(xml);
+    done();
+    if (xml === createRequestUpdateCommand(4) && status !== undefined) {
+      receive(`<methodResponse><array><string>selve.GW.device.getValues</string>${values(status, position)}<string>Office</string></array></methodResponse>`);
+    }
+  };
+  const warnings = [];
+  const errors = [];
+  const logger = {...log, warn: (...args) => warnings.push(args.join(" ")), error: (...args) => errors.push(args.join(" "))};
+  const usb = new USBRfService(logger, "/dev/mock", {serialPortFactory: () => port});
+  t.after(() => usb.shutdown());
+  const accessory = makeAccessory("Office");
+  new SelveShutter(hap, logger, {name: "Office", device: 4, showStop: true, ...options}, usb, accessory);
+  const covering = accessory.getService(hap.Service.WindowCovering);
+  const current = covering.getCharacteristic(hap.Characteristic.CurrentPosition);
+  const target = covering.getCharacteristic(hap.Characteristic.TargetPosition);
+  const state = covering.getCharacteristic(hap.Characteristic.PositionState);
+  const stop = accessory.getServiceById(hap.Service.Switch, "3").getCharacteristic(hap.Characteristic.On);
+  const advance = async ms => {
+    await setImmediate();
+    for (let elapsed = 0; elapsed < ms; elapsed += 500) {
+      t.mock.timers.tick(Math.min(500, ms - elapsed));
+      await setImmediate();
+    }
+  };
+  await advance(500);
+  assert.deepEqual(writes.splice(0), [createRequestUpdateCommand(4)]);
+  assert.equal(await current.handleGetRequest(), 50);
+  return {
+    usb, writes, warnings, errors, receive, advance, target, stop, accessory, port,
+    reply(percent, state = 1, destination) {
+      receive(`<methodResponse><array><string>selve.GW.device.getValues</string>${values(state, percent, destination)}</array></methodResponse>`);
+    },
+    snapshot: () => Promise.all([current, target, state].map(c => c.handleGetRequest())),
+    dropReplies() { status = undefined; },
+    movingAt(percent) { position = percent; status = 2; },
+    settleAt(percent) { position = percent; status = 1; },
+    response(accepted = 1) {
+      receive(`<methodResponse><array><string>selve.GW.command.device</string><int>${accepted}</int></array></methodResponse>`);
+    },
+    event(status, percent, destination, flags) {
+      receive(`<methodCall><methodName>selve.GW.event.device</methodName><array>${values(status, percent, destination, flags)}<string>Office</string><int>1</int></array></methodCall>`);
+    },
+  };
+}
+
+const syntaxFault = "<methodResponse><fault><array><string>Syntax error!</string><int>8</int></array></fault></methodResponse>";
+
+for (const device of [4, 63]) {
+  test(`late fault from a read on device ${device} cannot reject an acknowledged slider`, async t => {
+    const g = await gateway(t);
+    g.dropReplies();
+    await g.usb.requestUpdate(device);
+    const move = g.target.handleSetRequest(60).catch(error => error);
+    await g.advance(510);
+    g.receive(syntaxFault);
+    await g.advance(12);
+    g.response();
+    g.receive(commandResult([4], [], 7));
+    assert.equal(await move, undefined);
+    assert.equal(g.target.value, 60);
+    assert.deepEqual(g.warnings, []);
+    assert.deepEqual(g.writes, [createRequestUpdateCommand(device), createMovePositionCommand(4, 60)]);
+    assert.match(g.errors[0], /Syntax error!.*USB trace.*command.device\(4,7,1,26214\).*drain.*fault code=8/);
+    assert.doesNotMatch(g.errors[0], /rejected a command/);
+  });
+}
+
+for (const outcome of ["rejected", "motor failure", "no result", "success without ACK"]) {
+  test(`unattributed fault with an outstanding read respects ${outcome}`, async t => {
+    const g = await gateway(t);
+    g.dropReplies();
+    await g.usb.requestUpdate(4);
+    const move = g.target.handleSetRequest(60).catch(error => error);
+    await g.advance(500);
+    g.receive(syntaxFault);
+    await g.advance(10);
+    assert.equal(g.warnings.length, 0);
+    if (outcome === "rejected") g.response(0);
+    if (outcome === "motor failure") g.receive(commandResult([], [4], 7));
+    if (outcome === "success without ACK") g.receive(commandResult([4], [], 7));
+    if (outcome === "no result") {
+      g.event(1, 60);
+      await g.advance(2990);
+    }
+    if (outcome === "success without ACK") {
+      assert.equal(await move, undefined);
+    } else {
+      assert.equal(await move, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      assert.match(g.warnings[0], outcome === "motor failure" ? /command 7 failed/ : /gateway/);
+    }
+    assert.equal(g.writes.length, 2);
+  });
+}
+
+test("a genuine fault after all reads answered rejects immediately and does not poison the next move", async t => {
+  const g = await gateway(t);
+  await g.usb.requestUpdate(4);
+  const move = communicationFailure(g.target.handleSetRequest(60));
+  await g.advance(500);
+  g.receive(syntaxFault);
+  await move;
+  assert.match(g.warnings[0], /gateway rejected/);
+  const next = g.target.handleSetRequest(62);
+  await g.advance(500);
+  g.receive(commandResult([4], [], 7));
+  await next;
+  assert.equal(g.target.value, 62);
+});
+
+function communicationFailure(write) {
+  return assert.rejects(write, error => error === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+}
+
+test("replaced sliders complete quietly but a real failure of the newest target reaches HomeKit", async t => {
+  const g = await gateway(t);
+  const moves = Promise.allSettled([85, 88, 82, 86].map(value => g.target.handleSetRequest(value)));
+  await g.advance(500);
+  assert.deepEqual(g.writes, [createMovePositionCommand(4, 86)]);
+  assert.deepEqual(g.warnings, []);
+  g.response();
+  g.receive(commandResult([], [4], 7));
+  const results = await moves;
+  assert.deepEqual(results.map(r => r.status), ["fulfilled", "fulfilled", "fulfilled", "rejected"]);
+  assert.equal(results[3].reason, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  assert.equal(g.warnings.length, 1);
+  assert.match(g.warnings[0], /command 7 failed/);
+  assert.equal(g.target.value, 50);
+  assert.equal(await g.target.handleGetRequest(), 50);
+});
+
+test("USB loss in a burst fails both outstanding moves and leaves only the replaced slider quiet", async t => {
+  const g = await gateway(t);
+  const active = g.target.handleSetRequest(85);
+  await setImmediate();
+  const moves = Promise.allSettled([active, g.target.handleSetRequest(88), g.target.handleSetRequest(82)]);
+  g.port.emit("error", new Error("USB disconnected"));
+  await g.advance(0);
+  const failure = {status: "rejected", reason: hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE};
+  assert.deepEqual(await moves, [failure, {status: "fulfilled", value: undefined}, failure]);
+  assert.equal(g.warnings.filter(line => line.includes("Move failed")).length, 2);
+  await communicationFailure(g.target.handleGetRequest());
+  assert.deepEqual(g.writes, [createMovePositionCommand(4, 85)]);
+});
+
+test("Stop cancels queued presets and sliders quietly but reports its own failure", async t => {
+  const g = await gateway(t, {showIntermediate1: true, showIntermediate2: true});
+  const buttons = ["1", "2"].map(id => g.accessory.getServiceById(hap.Service.Switch, id).getCharacteristic(hap.Characteristic.On));
+  const pending = Promise.allSettled([...buttons.map(b => b.handleSetRequest(true)), g.target.handleSetRequest(70)]);
+  const stop = communicationFailure(g.stop.handleSetRequest(true));
+  await g.advance(500);
+  assert.deepEqual(g.writes, [createStopCommand(4)]);
+  assert.deepEqual((await pending).map(r => r.status), ["fulfilled", "fulfilled", "fulfilled"]);
+  assert.deepEqual(g.warnings, []);
+  assert.equal(g.target.value, 50);
+  g.response();
+  g.receive(commandResult([], [4], 0));
+  await stop;
+  await g.advance(500);
+  assert.equal(g.warnings.length, 1);
+  assert.match(g.warnings[0], /command 0 failed/);
+  for (const button of buttons) { assert.equal(button.value, false); }
+});
+
+test("Stop cancels unsent slider targets even if the original slider result arrives late", async t => {
+  const g = await gateway(t);
+  const first = g.target.handleSetRequest(80);
+  await setImmediate();
+  g.response();
+  g.event(2, 55);
+  const pending = Promise.allSettled([first, g.target.handleSetRequest(70), g.target.handleSetRequest(20)]);
+  const stop = g.stop.handleSetRequest(true);
+  await g.advance(500);
+  const afterStop = [...g.writes];
+  g.response();
+  g.settleAt(60);
+  g.receive(commandResult([4], [], 0));
+  await g.advance(1000);
+  g.receive(commandResult([], [4], 7));
+  await g.advance(60000);
+  await Promise.all([pending, stop]);
+  assert.deepEqual(afterStop, [createMovePositionCommand(4, 80), createStopCommand(4)]);
+  assert.deepEqual(await g.snapshot(), [60, 60, 2]);
+  assert.deepEqual(g.writes, [...afterStop, createRequestUpdateCommand(4)]);
+});
+
+test("rapid slider changes keep only the newest unsent target across a delayed failure", async t => {
+  const g = await gateway(t);
+  const first = g.target.handleSetRequest(80);
+  await setImmediate();
+  g.response();
+  const earlier = Promise.allSettled([first, g.target.handleSetRequest(70)]);
+  const latest = g.target.handleSetRequest(20);
+  g.event(1, 55);
+  await g.advance(1500);
+  g.receive(commandResult([], [4], 7));
+  await g.advance(500);
+  assert.equal(await g.target.handleGetRequest(), 20);
+  g.response();
+  g.receive(commandResult([4], [], 7));
+  g.settleAt(20);
+  g.event(1, 20);
+  await g.advance(30000);
+  const [results] = await Promise.all([earlier, latest]);
+  assert.deepEqual(results, [
+    {status: "rejected", reason: hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE},
+    {status: "fulfilled", value: undefined},
+  ]);
+  assert.equal(g.warnings.length, 1);
+  assert.match(g.warnings[0], /command 7 failed/);
+  assert.deepEqual(await g.snapshot(), [20, 20, 2]);
+  assert.deepEqual(g.writes, [createMovePositionCommand(4, 80), createMovePositionCommand(4, 20)]);
+});
+
+test("expiry covers a slow USB open while Stop still takes priority", async t => {
+  const g = await gateway(t);
+  let open;
+  g.port.emit("error", new Error("USB lost"));
+  g.port.open = done => { open = () => { g.port.isOpen = true; done(); }; };
+  const expired = assert.rejects(g.usb.sendMovePosition(5, 80), /expir/i);
+  await g.advance(8500);
+  const stop = g.usb.sendStop(4);
+  open();
+  await setImmediate();
+  g.receive(commandResult([4], [], 0));
+  await g.advance(5000);
+  await Promise.all([expired, stop]);
+  assert.equal(g.writes[0], createStopCommand(4));
+  assert.ok(!g.writes.includes(createMovePositionCommand(5, 80)));
+});
+
+test("a fresh write can confirm normally once both ambiguous results have arrived", async t => {
+  const g = await gateway(t);
+  const first = communicationFailure(g.stop.handleSetRequest(true));
+  await setImmediate();
+  g.response();
+  const next = communicationFailure(g.stop.handleSetRequest(true));
+  await g.advance(3500);
+  g.response();
+  g.receive(commandResult([4], [], 0));
+  await g.advance(500);
+  g.receive(commandResult([], [4], 0));
+  await g.advance(1500);
+  await Promise.all([first, next]);
+  const final = g.stop.handleSetRequest(true);
+  await setImmediate();
+  g.response();
+  g.receive(commandResult([4], [], 0));
+  await final;
+  assert.equal(g.writes.filter(xml => xml === createStopCommand(4)).length, 3);
+});
+
+test("a new slider after Stop is protected from the interrupted slider's late success", async t => {
+  const g = await gateway(t);
+  const first = communicationFailure(g.target.handleSetRequest(80));
+  await setImmediate();
+  g.response();
+  const stop = g.stop.handleSetRequest(true);
+  await g.advance(500);
+  g.response();
+  g.receive(commandResult([4], [], 0));
+  await stop;
+  let settled = false;
+  const next = g.target.handleSetRequest(35).catch(error => error).finally(() => { settled = true; });
+  await g.advance(500);
+  g.response();
+  g.receive(commandResult([4], [], 7));
+  await g.advance(500);
+  assert.equal(settled, false);
+  g.receive(commandResult([], [4], 7));
+  g.settleAt(60);
+  await g.advance(30000);
+  await first;
+  assert.equal(await next, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  assert.deepEqual(await g.snapshot(), [60, 60, 2]);
+});
+
+async function confirmedMove(g, target) {
+  const write = g.target.handleSetRequest(target);
+  await g.advance(0);
+  g.response();
+  await g.advance(450);
+  g.receive(commandResult([4], [], 7));
+  await write;
+}
+
+test("a real obstruction at the starting position bypasses stale feedback filtering", async t => {
+  const g = await gateway(t);
+  const obstruction = g.accessory.getService(hap.Service.WindowCovering).getCharacteristic(hap.Characteristic.ObstructionDetected);
+  await confirmedMove(g, 60);
+  g.event(1, 50, 60, 16);
+  assert.equal(g.target.value, 60);
+  assert.equal(obstruction.value, false);
+  g.event(1, 50, 60, 36);
+  assert.equal(obstruction.value, true);
+  assert.deepEqual(await g.snapshot(), [50, 50, 2]);
+  g.event(1, 50);
+  assert.equal(obstruction.value, false);
+});
+
+for (const final of ["event", "poll", "missing"]) {
+  test(`a late 59% event cannot replace 60% with the final report via ${final}`, async t => {
+    const g = await gateway(t);
+    g.event(1, 78);
+    await confirmedMove(g, 59);
+    g.event(3, 59, 59);
+    await g.advance(400);
+    await confirmedMove(g, 60);
+    g.settleAt(60);
+    if (final === "event") g.event(1, 60);
+    if (final === "poll") await g.advance(550);
+    await g.advance(190);
+    g.event(1, 59);
+    assert.equal(g.target.value, 60);
+    await g.advance(1000);
+    assert.deepEqual(await g.snapshot(), [60, 60, 2]);
+    g.event(3, 60, 59);
+    g.event(1, 59);
+    assert.deepEqual(await g.snapshot(), [59, 59, 2]);
+  });
+}
+
+for (const staleFirst of [true, false]) {
+  test(`overlapping slider and Stop reads recover the real stop, stale first=${staleFirst}`, async t => {
+    const g = await gateway(t);
+    g.dropReplies();
+    await confirmedMove(g, 80);
+    g.event(2, 59, 80);
+    await g.advance(550);
+    const stop = g.stop.handleSetRequest(true);
+    await g.advance(500);
+    g.response();
+    g.receive(commandResult([4], [], 0));
+    await stop;
+    await g.advance(1000);
+    for (const value of staleFirst ? [59, 61] : [61, 59]) g.reply(value);
+    g.settleAt(61);
+    await g.advance(2500);
+    assert.deepEqual(await g.snapshot(), [61, 61, 2]);
+    assert.equal(g.writes.filter(xml => xml.includes("command.device")).length, 2);
+  });
+}
+
+test("a late Stop event cannot undo a new slider request", async t => {
+  const g = await gateway(t);
+  const stop = g.stop.handleSetRequest(true);
+  await g.advance(0);
+  g.receive(commandResult([4], [], 0));
+  await stop;
+  await g.advance(500);
+  await confirmedMove(g, 75);
+  g.event(1, 58);
+  assert.equal(g.target.value, 75);
+  g.settleAt(75);
+  await g.advance(1500);
+  assert.deepEqual(await g.snapshot(), [75, 75, 2]);
+});
+
+test("a forty-second trip recovers without the last event and stops polling", async t => {
+  const g = await gateway(t);
+  g.event(1, 0);
+  await confirmedMove(g, 100);
+  g.movingAt(78);
+  await g.advance(39550);
+  g.settleAt(100);
+  await g.advance(25000);
+  assert.deepEqual(await g.snapshot(), [100, 100, 2]);
+  const count = g.writes.length;
+  await g.advance(120000);
+  assert.equal(g.writes.length, count);
+});
+
+test("endless moving replies cannot restart polling after the travel limit", async t => {
+  const g = await gateway(t);
+  await confirmedMove(g, 100);
+  g.movingAt(78);
+  await g.advance(180000);
+  await communicationFailure(g.target.handleGetRequest());
+  assert.equal(g.writes.length, 9);
+  g.event(1, 100);
+  assert.deepEqual(await g.snapshot(), [100, 100, 2]);
+});
+
+test("a late anonymous rejection cannot fail another motor's acknowledged move", async t => {
+  const g = await gateway(t);
+  const first = assert.rejects(g.usb.sendMovePosition(63, 80), /timeout/);
+  await g.advance(4000);
+  await first;
+  const next = g.target.handleSetRequest(45).catch(error => error);
+  await g.advance(0);
+  g.response(0);
+  g.response();
+  g.receive(commandResult([4], [], 7));
+  assert.equal(await next, undefined);
+});
+
+for (const success of [true, false]) {
+  test(`Stop leaves the preceding move's result intact, success=${success}`, async t => {
+    const g = await gateway(t);
+    const first = g.target.handleSetRequest(60).catch(error => error);
+    await g.advance(0);
+    g.response();
+    const stop = g.stop.handleSetRequest(true);
+    await g.advance(500);
+    assert.equal(g.writes.at(-1), createStopCommand(4));
+    g.response();
+    g.receive(success ? commandResult([4], [], 7) : commandResult([], [4], 7));
+    g.receive(commandResult([4], [], 0));
+    await stop;
+    assert.equal(await first, success ? undefined : hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    assert.equal(g.warnings.length, success ? 0 : 1);
+    if (!success) assert.match(g.warnings[0], /command 7 failed/);
+  });
+}
+
+test("a genuine intermediate stop after a reversal reaches Home on the first poll", async t => {
+  const g = await gateway(t);
+  await confirmedMove(g, 59);
+  g.event(2, 56, 59);
+  await g.advance(100);
+  await confirmedMove(g, 40);
+  g.settleAt(55);
+  await g.advance(550);
+  assert.deepEqual(await g.snapshot(), [55, 55, 2]);
+});
+
+test("a rejected replacement lets the previous move report its final stop", async t => {
+  const g = await gateway(t);
+  await confirmedMove(g, 60);
+  g.event(2, 55, 60);
+  const failed = communicationFailure(g.target.handleSetRequest(70));
+  await g.advance(50);
+  g.response(0);
+  await failed;
+  g.event(1, 60);
+  assert.deepEqual(await g.snapshot(), [60, 60, 2]);
+});
+
+test("a genuine stop at the previous target is eventually accepted", async t => {
+  const g = await gateway(t);
+  await confirmedMove(g, 59);
+  await g.advance(100);
+  await confirmedMove(g, 60);
+  g.event(1, 59);
+  g.settleAt(59);
+  await g.advance(7000);
+  assert.deepEqual(await g.snapshot(), [59, 59, 2]);
+});
