@@ -743,3 +743,37 @@ test("extreme ventilation settings cannot round distant positions to fully open 
     }
   }
 });
+
+test("USB fault traces are bounded, rate limited and omit raw payloads", async t => {
+  t.mock.timers.enable({apis: ["Date"]});
+  const port = new MockSerialPort();
+  const errors = [];
+  const service = new USBRfService({...log, error: line => errors.push(line)}, "/dev/mock", {
+    serialPortFactory: () => port, commandDelayMs: 0,
+  });
+  t.after(() => service.shutdown());
+  for (let id = 5; id <= 12; id++) await service.requestUpdate(id);
+  port.emit("data", "<methodResponse><array><string>selve.GW.device.getValues</string><int>12</int><int>1</int><int>0</int><string>Office</string></array></methodResponse>");
+  await service.sendMovePosition(4, 60);
+  port.emit("data", "<methodResponse><array><string>selve.GW.command.device</string><int>1</int></array></methodResponse>");
+  port.emit("data", commandResult([4], [], 7));
+  assert.deepEqual(errors, []);
+  const fault = `<methodResponse><fault><array><string>Syntax error!\n${"x".repeat(5000)}secret</string><int>8</int></array></fault></methodResponse>`;
+  for (let i = 0; i < 50; i++) port.emit("data", fault);
+  assert.match(errors[0], /code=8.*USB trace.*getValues\(12\).*response=12/);
+  assert.match(errors[0], /command.device\(4,7,1,26214\).*140B.*drain.*response=1.*result command=7 success=0x10/);
+  assert.doesNotMatch(errors[0], /getValues\(5\)/);
+  assert.equal(errors.length, 5);
+  assert.match(errors.at(-1), /suppressed/);
+  assert.equal(errors.filter(line => line.includes("USB trace")).length, 1);
+  port.emit("error", new Error("USB disconnected"));
+  await service.requestUpdate(5);
+  t.mock.timers.tick(30000);
+  port.emit("data", fault);
+  assert.match(errors.at(-1), /USB trace.*getValues\(5\)/);
+  assert.doesNotMatch(errors.at(-1), /command.device/);
+  for (const line of errors) {
+    assert.ok(line.length < 2048);
+    assert.doesNotMatch(line, /<method|Office|secret|\n/);
+  }
+});
