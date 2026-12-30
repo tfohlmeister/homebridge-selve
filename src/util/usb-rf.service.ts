@@ -11,6 +11,9 @@ import { COMMEO_MAX_POSITION, VENTILATION_PRESET, type MotorReading, type Ventil
 
 const COMMEO_TIMEOUT = 10000;
 const COMMEO_COMMAND_DELAY = 500;
+const TRACE_ENTRIES = 12;
+const TRACE_INTERVAL_MS = 30000;
+const FAULT_REPORTS_PER_INTERVAL = 5;
 const DRIVE_POS_1 = 3;
 const COMMAND_TYPE = 1;
 
@@ -158,6 +161,9 @@ export class USBRfService {
   private connection: Connection | undefined;
   private commandQueue: Promise<void> = Promise.resolve();
   private rejectCommand: ((error: Error) => void) | undefined;
+  private readonly trace: string[] = [];
+  private nextTraceAt = 0;
+  private faultReports = 0;
   private stopped = false;
   private outageReported = false;
   private readonly serialPortFactory: (path: string, baudRate: number) => SerialPortLike;
@@ -179,6 +185,35 @@ export class USBRfService {
     for (const calibration of this.ventilation.values()) {
       calibration.cancel();
     }
+  }
+
+  private record(event: string): void {
+    if (this.trace.length === TRACE_ENTRIES) {
+      this.trace.shift();
+    }
+    this.trace.push(`${performance.now().toFixed(1)}ms ${event.slice(0, 100)}`);
+  }
+
+  private reportFault(fault: {array?: {int?: string; string?: string}; string?: string} | string): void {
+    const fields = typeof fault === "string" ? {string: fault} : fault.array ?? fault;
+    const rawCode = typeof fault === "string" ? undefined : fault.array?.int;
+    const code = typeof rawCode === "string" && /^\d{1,5}$/.test(rawCode) ? rawCode : "?";
+    const detail = typeof fields.string === "string" ? fields.string.slice(0, 80).replace(/[^ -~]/g, " ") : "";
+    this.record(`fault code=${code}`);
+    const now = Date.now();
+    let history = "";
+    if (now >= this.nextTraceAt) {
+      this.faultReports = 0;
+      this.nextTraceAt = now + TRACE_INTERVAL_MS;
+      history = ` USB trace [${this.trace.join(" | ")}]`;
+    }
+    if (this.faultReports >= FAULT_REPORTS_PER_INTERVAL) {
+      return;
+    }
+    if (++this.faultReports === FAULT_REPORTS_PER_INTERVAL) {
+      history = " Further fault diagnostics suppressed for the rest of this interval";
+    }
+    this.log.error(`Selve gateway fault code=${code} ${detail}${history}`);
   }
 
   private handleCommandResult(result?: { int?: unknown; base64?: unknown }): void {
@@ -233,17 +268,25 @@ export class USBRfService {
         const message = parser.parse(input);
         if (message.methodResponse?.fault) {
           this.cancelLearning();
-          this.log.error("Selve gateway rejected a command", JSON.stringify(message.methodResponse.fault));
+          this.reportFault(message.methodResponse.fault);
           continue;
         }
         const response = message.methodResponse?.array;
         const call = message.methodCall;
-        if (response?.string === "selve.GW.command.device" && response.int === "0") {
+        if (response?.string === "selve.GW.command.device" && ["0", "1"].includes(response.int)) {
+          this.record(`command.device response=${response.int}`);
+          if (response.int === "1") {
+            continue;
+          }
           this.cancelLearning();
           this.log.warn("Selve gateway reported a failed command");
           continue;
         }
         if (call?.methodName === "selve.GW.command.result") {
+          const [success, failure] = toArray(call.array?.base64).map(deviceMask);
+          if (success !== undefined && failure !== undefined) {
+            this.record(`result command=${Number(call.array.int?.[0])} success=0x${success.toString(16)} failure=0x${failure.toString(16)}`);
+          }
           this.handleCommandResult(call.array);
           continue;
         }
@@ -251,6 +294,9 @@ export class USBRfService {
         if (parsed) {
           // Reopening the port alone doesn't prove the gateway is responding.
           this.outageReported = false;
+          if (response) {
+            this.record(`getValues response=${parsed.device}`);
+          }
           const calibration = this.ventilation.get(Number(parsed.device));
           if (calibration) {
             const { status, position, target, flags } = parsed.reading;
@@ -313,6 +359,7 @@ export class USBRfService {
       connection.port.removeListener("data", connection.onData);
       connection.rejectReady(error);
       if (this.connection === connection) {
+        this.trace.length = 0;
         this.reportOutage(error);
         this.cancelLearning();
         this.rejectCommand?.(error);
@@ -372,13 +419,14 @@ export class USBRfService {
   }
 
   private writeSerial(commandXml: () => string): Promise<void> {
-    const command = this.commandQueue.then(() => this.writeSerialNow(commandXml));
+    const queuedAt = performance.now();
+    const command = this.commandQueue.then(() => this.writeSerialNow(commandXml, queuedAt));
     this.commandQueue = command.catch(() => undefined).then(() =>
       this.stopped ? undefined : new Promise<void>((resolve) => setTimeout(resolve, this.commandDelayMs)));
     return command;
   }
 
-  private writeSerialNow(commandXml: () => string): Promise<void> {
+  private writeSerialNow(commandXml: () => string, queuedAt: number): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false;
       let connection: Connection | undefined;
@@ -417,7 +465,11 @@ export class USBRfService {
             return;
           }
           phase = "writing to the port";
-          current.port.write(commandXml(), (error?: Error | null) => {
+          const xml = commandXml();
+          const method = xml.includes("command.device") ? "command.device" : "getValues";
+          const args = Array.from(xml.matchAll(/<int>(\d+)<\/int>/g), match => match[1]).join(",");
+          this.record(`write ${method}(${args}) ${Buffer.byteLength(xml)}B queued=${Math.round(performance.now() - queuedAt)}ms`);
+          current.port.write(xml, (error?: Error | null) => {
             if (settled) {
               return;
             }
@@ -425,7 +477,12 @@ export class USBRfService {
               finish(error);
             } else {
               phase = "draining the port";
-              current.port.drain(finish);
+              current.port.drain(error => {
+                if (!settled && !error) {
+                  this.record("drain");
+                }
+                finish(error);
+              });
             }
           });
         }).catch(finish);
