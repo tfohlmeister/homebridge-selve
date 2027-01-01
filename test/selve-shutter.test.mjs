@@ -327,7 +327,9 @@ async function gateway(t, options = {}) {
   };
   const warnings = [];
   const errors = [];
-  const logger = {...log, warn: (...args) => warnings.push(args.join(" ")), error: (...args) => errors.push(args.join(" "))};
+  const diagnostics = [];
+  const logger = {...log, info: message => diagnostics.push(message),
+    warn: (...args) => warnings.push(args.join(" ")), error: (...args) => errors.push(args.join(" "))};
   const usb = new USBRfService(logger, "/dev/mock", {serialPortFactory: () => port});
   t.after(() => usb.shutdown());
   const accessory = makeAccessory("Office");
@@ -348,7 +350,7 @@ async function gateway(t, options = {}) {
   assert.deepEqual(writes.splice(0), [createRequestUpdateCommand(4)]);
   assert.equal(await current.handleGetRequest(), 50);
   return {
-    usb, writes, warnings, errors, receive, advance, target, stop, accessory, port,
+    usb, writes, warnings, errors, diagnostics, receive, advance, target, stop, accessory, port,
     reply(percent, state = 1, destination) {
       receive(`<methodResponse><array><string>selve.GW.device.getValues</string>${values(state, percent, destination)}</array></methodResponse>`);
     },
@@ -366,6 +368,215 @@ async function gateway(t, options = {}) {
 }
 
 const syntaxFault = "<methodResponse><fault><array><string>Syntax error!</string><int>8</int></array></fault></methodResponse>";
+
+for (const age of [2999, 3000, 3177]) {
+  for (const result of ["success", "failure", "missing"]) {
+    test(`Stop after an anonymous fault with a ${age} ms old read and ${result} result`, async t => {
+      const g = await gateway(t);
+      g.dropReplies();
+      await g.usb.requestUpdate(3);
+      await g.advance(age - 137);
+      const stop = g.stop.handleSetRequest(true).catch(error => error);
+      await g.advance(137);
+      g.receive(syntaxFault);
+      g.event(1, 53);
+      await g.advance(63);
+      if (result === "success") g.receive(commandResult([4], [], 0));
+      if (result === "failure") g.receive(commandResult([], [4], 0));
+      await g.advance(2800);
+      assert.equal(await stop, result === "success" ? undefined : hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      assert.match(g.errors[0], new RegExp(`readAge=${age}ms`));
+      if (result === "success") assert.ok(g.diagnostics.some(line => line.includes("success after fault")));
+      if (result === "failure") assert.match(g.warnings[0], /command 0 failed/);
+      assert.deepEqual(g.writes, [createRequestUpdateCommand(3), createStopCommand(4)]);
+    });
+  }
+}
+
+for (const age of [5999, 6000, 6001, 60000]) {
+  test(`a fault with a ${age} ms old read cannot reject a confirmed Stop`, async t => {
+    const g = await gateway(t);
+    await g.usb.requestUpdate(3);
+    await g.advance(age - 137);
+    const stop = g.stop.handleSetRequest(true).catch(error => error);
+    await g.advance(137);
+    g.receive(syntaxFault);
+    await g.advance(63);
+    g.receive(commandResult([4], [], 0));
+    assert.equal(await stop, undefined);
+    assert.deepEqual(g.warnings, []);
+  });
+}
+
+for (const failureFirst of [true, false]) {
+  test(`a fault before a replacement Stop cannot transfer success, failure first=${failureFirst}`, async t => {
+    const g = await gateway(t);
+    await g.usb.requestUpdate(3);
+    await g.advance(5863);
+    const first = g.stop.handleSetRequest(true).catch(error => error);
+    await g.advance(137);
+    g.receive(syntaxFault);
+    await g.advance(103);
+    const second = g.stop.handleSetRequest(true).catch(error => error);
+    await g.advance(260);
+    assert.deepEqual(g.writes.slice(1), [createStopCommand(4), createStopCommand(4)]);
+    const success = commandResult([4], [], 0);
+    const failure = commandResult([], [4], 0);
+    g.event(1, 53);
+    await g.advance(100);
+    g.receive(failureFirst ? failure : success);
+    await g.advance(150);
+    g.receive(failureFirst ? success : failure);
+    await g.advance(2750);
+    assert.equal(await second, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    assert.equal(await first, undefined);
+    assert.match(g.warnings[0], /command 0 failed/);
+  });
+}
+
+test("one answer to two scheduled reads leaves a possible source for a late fault", async t => {
+  const g = await gateway(t);
+  g.dropReplies();
+  await confirmedMove(g, 60);
+  await g.advance(3100);
+  assert.equal(g.writes.filter(xml => xml === createRequestUpdateCommand(4)).length, 2);
+  g.reply(60);
+  await g.advance(500);
+  const move = g.target.handleSetRequest(70).catch(error => error);
+  await g.advance(137);
+  g.receive(syntaxFault);
+  g.receive(commandResult([4], [], 7));
+  assert.equal(await move, undefined);
+  assert.match(g.errors[0], /readAge=\d+ms/);
+  assert.deepEqual(await g.snapshot(), [60, 70, 2]);
+});
+
+for (const order of [
+  "fault failure stopped", "fault stopped failure", "failure fault stopped",
+  "failure stopped fault", "stopped fault failure", "stopped failure fault",
+]) {
+  test(`repeated Stop cannot recover from two failures in order ${order}`, async t => {
+    const g = await gateway(t);
+    const first = g.stop.handleSetRequest(true);
+    await g.advance(0);
+    const second = g.stop.handleSetRequest(true).catch(error => error);
+    await g.advance(500);
+    await first;
+    for (const step of order.split(" ")) {
+      if (step === "fault") g.receive(syntaxFault);
+      if (step === "failure") g.receive(commandResult([], [4], 0));
+      if (step === "stopped") g.event(1, 53);
+    }
+    await g.advance(3000);
+    assert.equal(await second, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    assert.match(g.warnings[0], /command 0 failed/);
+  });
+}
+
+test("a stopped event cannot hide a failed unacknowledged replacement Stop", async t => {
+  const g = await gateway(t);
+  const first = g.stop.handleSetRequest(true);
+  await g.advance(0);
+  const second = communicationFailure(g.stop.handleSetRequest(true));
+  await g.advance(500);
+  await first;
+  g.receive(commandResult([], [4], 0));
+  g.event(1, 53);
+  await g.advance(3000);
+  await second;
+  assert.match(g.warnings[0], /command 0 failed/);
+});
+
+test("both positive results settle overlapping Stops after a fault without waiting for feedback", async t => {
+  const g = await gateway(t);
+  const first = g.stop.handleSetRequest(true);
+  await g.advance(0);
+  const second = g.stop.handleSetRequest(true);
+  await g.advance(500);
+  await first;
+  g.receive(syntaxFault);
+  g.receive(commandResult([4], [], 0));
+  g.receive(commandResult([4], [], 0));
+  await second;
+  assert.deepEqual(g.warnings, []);
+});
+
+for (const reply of ["fault", "rejection"]) {
+  test(`two motors cannot both recover on stopped feedback after one anonymous ${reply}`, async t => {
+    const g = await gateway(t);
+    const stops = Promise.allSettled([g.usb.sendStop(4), g.usb.sendStop(5)]);
+    await g.advance(637);
+    if (reply === "fault") g.receive(syntaxFault);
+    else g.response(0);
+    g.event(1, 53);
+    g.receive("<methodCall><methodName>selve.GW.event.device</methodName><array>" +
+      "<int>5</int><int>1</int><int>33000</int><int>33000</int><int>32</int></array></methodCall>");
+    await g.advance(3000);
+    assert.deepEqual((await stops).map(result => result.status), ["rejected", "rejected"]);
+  });
+}
+
+test("a late acknowledgement cannot make stopped feedback clear a gateway fault", async t => {
+  const g = await gateway(t);
+  const move = g.usb.sendMovePosition(5, 80);
+  await g.advance(100);
+  g.receive(commandResult([5], [], 7));
+  await move;
+  const stop = g.stop.handleSetRequest(true).catch(error => error);
+  await g.advance(500);
+  g.response();
+  g.receive(syntaxFault);
+  g.event(1, 53);
+  await g.advance(3000);
+  assert.equal(await stop, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+});
+
+test("a late acknowledgement cannot redirect a rejection to another motor's successful Stop", async t => {
+  const g = await gateway(t);
+  const prior = g.usb.sendStop(6);
+  await g.advance(100);
+  g.receive(commandResult([6], [], 0));
+  await prior;
+  const stops = Promise.allSettled([g.usb.sendStop(4), g.usb.sendStop(5)]);
+  await g.advance(500);
+  g.response();
+  await g.advance(500);
+  g.response(0);
+  g.event(1, 53);
+  g.receive(commandResult([5], [], 0));
+  await g.advance(3000);
+  assert.deepEqual((await stops).map(result => result.status), ["rejected", "fulfilled"]);
+});
+
+test("a late success from a superseded Stop cannot clear an ambiguous fault", async t => {
+  const g = await gateway(t);
+  g.dropReplies();
+  await g.usb.requestUpdate(3);
+  await g.advance(500);
+  const first = g.stop.handleSetRequest(true);
+  await g.advance(100);
+  g.response();
+  const second = communicationFailure(g.stop.handleSetRequest(true));
+  await g.advance(500);
+  await first;
+  g.receive(syntaxFault);
+  g.receive(commandResult([4], [], 0));
+  g.event(1, 53);
+  await g.advance(3000);
+  await second;
+});
+
+test("an ambiguous fault cannot be cleared by slider motion alone", async t => {
+  const g = await gateway(t);
+  g.dropReplies();
+  await g.usb.requestUpdate(3);
+  const move = communicationFailure(g.target.handleSetRequest(80));
+  await g.advance(550);
+  g.receive(syntaxFault);
+  g.event(2, 55, 80);
+  await g.advance(3000);
+  await move;
+});
 
 for (const device of [4, 63]) {
   test(`late fault from a read on device ${device} cannot reject an acknowledged slider`, async t => {
@@ -552,7 +763,7 @@ test("a stalled USB open expires the entire scene but retains Stop", async t => 
 });
 
 for (const success of [true, false]) {
-  test(`repeated Stop takes the next serial slot and reports its own result, success=${success}`, async t => {
+  test(`repeated Stop takes the next slot and a stopped poll settles an ambiguous result, success=${success}`, async t => {
     const g = await gateway(t);
     const first = g.stop.handleSetRequest(true);
     await g.advance(0);
@@ -565,8 +776,8 @@ for (const success of [true, false]) {
     g.receive(success ? commandResult([4], [], 0) : commandResult([], [4], 0));
     g.settleAt(53);
     await g.advance(3000);
-    assert.equal(await next, success ? undefined : hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    assert.equal(g.warnings.length, success ? 0 : 1);
+    assert.equal(await next, undefined);
+    assert.equal(g.warnings.length, 0);
     assert.deepEqual(await g.snapshot(), [53, 53, 2]);
   });
 }
@@ -574,6 +785,7 @@ for (const success of [true, false]) {
 for (const presses of [2, 3]) {
   test(`late successes cannot mask a failed Stop after ${presses} presses`, async t => {
     const g = await gateway(t);
+    g.movingAt(54);
     const previous = [];
     for (let i = 1; i < presses; i++) {
       previous.push(g.stop.handleSetRequest(true));
@@ -588,8 +800,50 @@ for (const presses of [2, 3]) {
     for (let i = 1; i < presses; i++) g.receive(commandResult([4], [], 0));
     await g.advance(200);
     g.receive(commandResult([], [4], 0));
+    await g.advance(3000);
     await last;
     assert.match(g.warnings[0], /command 0 failed/);
+  });
+}
+
+for (const result of ["missing", "failure", "mixed"]) {
+  test(`a delayed gateway rejection still blocks an unconfirmed replacement Stop (${result})`, async t => {
+    const g = await gateway(t);
+    const first = g.stop.handleSetRequest(true);
+    await g.advance(0);
+    const second = g.stop.handleSetRequest(true).catch(error => error);
+    await g.advance(500);
+    await first;
+    g.response(0);
+    g.response();
+    if (result === "mixed") g.receive(commandResult([4], [], 0));
+    if (result !== "missing") g.receive(commandResult([], [4], 0));
+    g.settleAt(53);
+    await g.advance(3000);
+    assert.equal(await second, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  });
+}
+
+for (const [fault, arrived] of [[false, 0], [false, 1], [true, 0], [true, 1]]) {
+  test(`late Stop successes cannot hide a failed third press, fault=${fault}, earlier results=${arrived}`, async t => {
+    const g = await gateway(t);
+    const first = g.stop.handleSetRequest(true);
+    await g.advance(0);
+    const second = g.stop.handleSetRequest(true).catch(error => error);
+    await g.advance(500);
+    await first;
+    if (fault) g.receive(syntaxFault);
+    if (arrived) g.receive(commandResult([4], [], 0));
+    g.event(1, 53);
+    await g.advance(3000);
+    assert.equal(await second, fault ? hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE : undefined);
+    const third = g.stop.handleSetRequest(true).catch(error => error);
+    await g.advance(100);
+    for (let i = arrived; i < 2; i++) g.receive(commandResult([4], [], 0));
+    g.receive(commandResult([], [4], 0));
+    await g.advance(3000);
+    assert.equal(await third, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    assert.match(g.warnings.at(-1), /command 0 failed/);
   });
 }
 
@@ -656,6 +910,102 @@ test("a real obstruction at the starting position bypasses stale feedback filter
   g.event(1, 50);
   assert.equal(obstruction.value, false);
 });
+
+for (const flags of [33, 34, 36]) {
+  for (const faultFirst of [true, false]) {
+    test(`failed move recovers after transient flags ${flags} and a lost final event, fault first=${faultFirst}`, async t => {
+      const g = await gateway(t);
+      const failed = communicationFailure(g.target.handleSetRequest(74));
+      await g.advance(137);
+      g.response();
+      await g.advance(786);
+      if (faultFirst) g.event(1, 50, 50, flags);
+      g.receive(commandResult([], [4], 7));
+      if (!faultFirst) g.event(1, 50, 50, flags);
+      await failed;
+      assert.deepEqual(await g.snapshot(), [50, 50, 2]);
+      assert.match(g.warnings[0], /command 7 failed/);
+      g.event(2, 51, 74);
+      g.movingAt(57);
+      await g.advance(1200);
+      g.settleAt(74);
+      await g.advance(3000);
+      assert.deepEqual(await g.snapshot(), [74, 74, 2]);
+      assert.ok(g.diagnostics.some(line => line.includes(`status=1 flags=${flags}`)));
+      await g.advance(120000);
+      assert.deepEqual(g.writes, [createMovePositionCommand(4, 74), createRequestUpdateCommand(4), createRequestUpdateCommand(4)]);
+    });
+  }
+}
+
+test("a persistent obstruction remains visible and verification ends even if status replies stop", async t => {
+  const g = await gateway(t);
+  const obstruction = g.accessory.getService(hap.Service.WindowCovering).getCharacteristic(hap.Characteristic.ObstructionDetected);
+  await confirmedMove(g, 74);
+  g.dropReplies();
+  g.event(1, 50, 50, 36);
+  await g.advance(120000);
+  assert.equal(obstruction.value, true);
+  assert.deepEqual(await g.snapshot(), [50, 50, 2]);
+  assert.deepEqual(g.writes, [createMovePositionCommand(4, 74), ...Array(3).fill(createRequestUpdateCommand(4))]);
+});
+
+test("clearing an alert at the same position keeps verification alive for delayed motion", async t => {
+  const g = await gateway(t);
+  const obstruction = g.accessory.getService(hap.Service.WindowCovering).getCharacteristic(hap.Characteristic.ObstructionDetected);
+  await confirmedMove(g, 74);
+  g.event(1, 50, 50, 33);
+  g.event(1, 50);
+  assert.equal(obstruction.value, false);
+  await g.advance(1000);
+  g.event(2, 53, 74);
+  g.settleAt(74);
+  await g.advance(2000);
+  assert.deepEqual(await g.snapshot(), [74, 74, 2]);
+});
+
+for (const status of [0, 1, 2]) {
+  test(`motion after an alert with status ${status} recovers position without confirming a missing result`, async t => {
+    const g = await gateway(t);
+    const failed = communicationFailure(g.target.handleSetRequest(74));
+    await g.advance(137);
+    g.response();
+    await g.advance(786);
+    g.event(status, 50, 74, 33);
+    g.event(2, 51, 74);
+    g.dropReplies();
+    await g.advance(77);
+    g.reply(57, 2, 74);
+    await g.advance(2000);
+    await failed;
+    g.reply(74);
+    assert.deepEqual(await g.snapshot(), [74, 74, 2]);
+    assert.equal(g.writes.filter(xml => xml.includes("command.device")).length, 1);
+  });
+}
+
+for (const action of ["Stop", "slider"]) {
+  test(`${action} takes over a fault check and ignores its delayed status`, async t => {
+    const g = await gateway(t);
+    await confirmedMove(g, 74);
+    g.dropReplies();
+    g.event(1, 50, 50, 33);
+    await g.advance(600);
+    assert.equal(g.writes.at(-1), createRequestUpdateCommand(4));
+    const stop = action === "Stop";
+    const next = stop ? g.stop.handleSetRequest(true) : g.target.handleSetRequest(35);
+    await g.advance(500);
+    g.reply(74);
+    assert.equal(await g.target.handleGetRequest(), stop ? 50 : 35);
+    g.receive(commandResult([4], [], stop ? 0 : 7));
+    await next;
+    const end = stop ? 54 : 35;
+    g.event(1, end);
+    await g.advance(120000);
+    assert.deepEqual(await g.snapshot(), [end, end, 2]);
+    assert.equal(g.writes.length, 3);
+  });
+}
 
 for (const final of ["event", "poll", "missing"]) {
   test(`a late 59% event cannot replace 60% with the final report via ${final}`, async t => {
@@ -951,6 +1301,7 @@ for (const rejectFirst of [true, false]) {
 
 test("Stop after a timeout accepts its own stopped poll without a final event", async t => {
   const g = await gateway(t);
+  g.movingAt(54);
   const first = communicationFailure(g.stop.handleSetRequest(true));
   await g.advance(3500);
   await first;
@@ -962,6 +1313,79 @@ test("Stop after a timeout accepts its own stopped poll without a final event", 
   await next;
   assert.deepEqual(await g.snapshot(), [62, 62, 2]);
 });
+
+test("a stopped poll confirms a single Stop with a missing result", async t => {
+  const g = await gateway(t);
+  const stop = g.stop.handleSetRequest(true);
+  g.settleAt(62);
+  await g.advance(3000);
+  await stop;
+  assert.deepEqual(await g.snapshot(), [62, 62, 2]);
+});
+
+test("a lost result cannot hide a genuine Stop failure a minute later", async t => {
+  const g = await gateway(t);
+  const first = g.stop.handleSetRequest(true);
+  await g.advance(0);
+  g.response();
+  g.event(1, 63);
+  await g.advance(60000);
+  await first;
+  const next = communicationFailure(g.stop.handleSetRequest(true));
+  await g.advance(50);
+  g.response();
+  g.receive(commandResult([], [4], 0));
+  g.event(1, 65);
+  await g.advance(3000);
+  await next;
+  assert.match(g.warnings[0], /command 0 failed/);
+});
+
+test("suppressing diagnostic bursts never suppresses a Stop failure in HomeKit", async t => {
+  const g = await gateway(t);
+  for (let i = 0; i < 10; i++) g.receive(commandResult([], [5], 7));
+  const stop = communicationFailure(g.stop.handleSetRequest(true));
+  await g.advance(100);
+  g.response();
+  g.event(1, 50);
+  g.receive(commandResult([], [4], 0));
+  await stop;
+  assert.equal(g.warnings.length, 1);
+  assert.match(g.warnings[0], /command 0 failed for device 4/);
+  assert.deepEqual(g.writes, [createStopCommand(4)]);
+});
+
+test("an unchanged poll cannot override conflicting Stop results", async t => {
+  const g = await gateway(t);
+  const first = g.stop.handleSetRequest(true);
+  await g.advance(0);
+  g.response();
+  const next = communicationFailure(g.stop.handleSetRequest(true));
+  await g.advance(500);
+  await first;
+  g.response();
+  g.receive(commandResult([], [4], 0));
+  g.receive(commandResult([4], [], 0));
+  await g.advance(3000);
+  await next;
+  assert.match(g.warnings[0], /command 0 failed/);
+});
+
+for (const reason of ["motion", "obstruction", "radio failure"]) {
+  test(`a stopped event cannot hide later ${reason} before the Stop deadline`, async t => {
+    const g = await gateway(t);
+    const stop = communicationFailure(g.stop.handleSetRequest(true));
+    await g.advance(100);
+    g.response();
+    g.event(1, 52);
+    await g.advance(2800);
+    if (reason === "motion") g.event(2, 55);
+    if (reason === "obstruction") g.event(1, 52, 52, 36);
+    if (reason === "radio failure") g.receive(commandResult([], [4], 0));
+    await g.advance(200);
+    await stop;
+  });
+}
 
 test("an ambiguous rejection cannot override a combined motor result", async t => {
   const g = await gateway(t);

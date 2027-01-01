@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { performance } from "node:perf_hooks";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { USBRfService, convertPositionToCommeo } from "../dist/util/usb-rf.service.js";
@@ -26,7 +27,8 @@ function gateway(t, autoResult = false, drainMs = 0) {
     }
     done();
   };
-  const log = { debug() {}, error() {}, warn() {} };
+  const diagnostics = [], errors = [];
+  const log = { debug() {}, info: line => diagnostics.push(line), error: line => errors.push(line), warn() {} };
   const usb = new USBRfService(log, "/dev/mock", {serialPortFactory: () => port});
   usb.eventEmitter.on("4", state => states.push(state.CurrentPosition));
   t.after(() => usb.shutdown());
@@ -43,7 +45,7 @@ function gateway(t, autoResult = false, drainMs = 0) {
       ? `<methodCall><methodName>selve.GW.event.device</methodName><array>${ints}</array></methodCall>`
       : `<methodResponse><array><string>selve.GW.device.getValues</string>${ints}</array></methodResponse>`);
   }
-  return {usb, advance, receive, commands, reads, status, states};
+  return {usb, port, advance, receive, commands, reads, status, states, diagnostics, errors};
 }
 
 async function loseResult(g) {
@@ -277,6 +279,183 @@ test("pressing Stop again does not wait for a lost Stop result", async t => {
   g.receive(commandResult([4], [], 0));
   await g.advance(3000);
   await Promise.all([first, second]);
+});
+
+for (const failureFirst of [true, false]) {
+  for (const stopped of [true, false]) {
+    test(`mixed Stop results require a stopped motor, failure first=${failureFirst}, stopped=${stopped}`, async t => {
+      const g = gateway(t);
+      const first = assert.rejects(g.usb.sendStop(4), /Superseded/);
+      await g.advance(600);
+      const second = g.usb.sendStop(4).catch(error => error);
+      await g.advance(150);
+      await first;
+      const failure = commandResult([], [4], 0);
+      const success = commandResult([4], [], 0);
+      g.receive(failureFirst ? failure : success);
+      await g.advance(300);
+      g.receive(failureFirst ? success : failure);
+      g.status(stopped ? 1 : 2, 20000, stopped ? 20000 : 0, true);
+      await g.advance(3000);
+      if (stopped) assert.equal(await second, undefined);
+      else assert.match((await second).message, /command 0 failed/);
+      assert.match(g.diagnostics[0], /ambiguous failure.*failure=0x10.*overlap=true/);
+      assert.match(g.diagnostics[1], stopped ? /timeout recovered.*event:stopped/ : /timeout failed.*event:unconfirmed/);
+    });
+  }
+}
+
+for (const missing of [0, 1]) {
+  test(`a settled burst of three Stops accounts for late results, missing=${missing}`, async t => {
+    const g = gateway(t);
+    const superseded = [];
+    for (let i = 0; i < 2; i++) {
+      superseded.push(assert.rejects(g.usb.sendStop(4), /Superseded/));
+      await g.advance(500);
+    }
+    const third = g.usb.sendStop(4);
+    await g.advance(100);
+    g.receive(commandResult([], [4], 0));
+    g.receive(commandResult([4], [], 0));
+    if (!missing) g.receive(commandResult([4], [], 0));
+    g.status(1, 20000, 20000, true);
+    await g.advance(3000);
+    await Promise.all([...superseded, third]);
+
+    const next = g.usb.sendStop(4).catch(error => error);
+    await g.advance(100);
+    g.receive(commandResult([4], [], 0));
+    if (missing) {
+      g.receive(commandResult([], [4], 0));
+      assert.match((await next).message, /command 0 failed/);
+    } else {
+      assert.equal(await next, undefined);
+    }
+  });
+}
+
+test("a stopped event confirms a Stop whose result got lost", async t => {
+  const g = gateway(t);
+  g.status(2, 30000, 0, true);
+  const stop = g.usb.sendStop(4).catch(error => error);
+  await g.advance(450);
+  g.status(1, 20000, 20000, true);
+  await g.advance(3000);
+  assert.equal(await stop, undefined);
+  assert.match(g.diagnostics[0], /device=4 command=0.*timeout recovered.*feedback=event:stopped/);
+});
+
+test("a failed second Stop and another motor's timeout retain separate timing and feedback", async t => {
+  const g = gateway(t);
+  t.mock.method(performance, "now", () => Date.now());
+  const first = g.usb.sendStop(4);
+  await g.advance(200);
+  g.receive(commandResult([4], [], 0));
+  await first;
+  assert.deepEqual(g.diagnostics, []);
+  const recovered = g.usb.sendStop(5);
+  const failed = assert.rejects(g.usb.sendStop(4), /command 0 failed for device 4/);
+  await g.advance(1000);
+  g.status(1, 20000, 20000, true);
+  g.receive(commandResult([], [4], 0));
+  await failed;
+  assert.match(g.diagnostics[0], /device=4 command=0.*failed.*failure=0x10.*queued=800ms.*elapsed=200ms.*feedback=event:stopped/);
+  assert.match(g.diagnostics[0], /USB trace.*success=0x10.*command.device\(4,0,1,0\).*failure=0x10/);
+  await g.advance(500);
+  g.receive("<methodResponse><array><string>selve.GW.device.getValues</string><int>5</int><int>1</int><int>12345</int></array></methodResponse>");
+  await g.advance(1800);
+  await recovered;
+  assert.match(g.diagnostics[1], /device=5 command=0.*timeout recovered.*queued=300ms.*elapsed=3000ms.*feedback=poll:stopped/);
+  assert.doesNotMatch(g.diagnostics[1], /USB trace/);
+  assert.deepEqual(g.commands, [[4, 0], [5, 0], [4, 0]]);
+});
+
+test("a slow positive Stop result is distinguishable from timeout recovery", async t => {
+  const g = gateway(t);
+  t.mock.method(performance, "now", () => Date.now());
+  await g.usb.requestUpdate(5);
+  const stop = g.usb.sendStop(4);
+  await g.advance(3400);
+  g.receive(commandResult([4], [], 0));
+  await stop;
+  assert.match(g.diagnostics[0], /slow success.*success=0x10.*queued=500ms.*elapsed=2900ms/);
+  await g.advance(500);
+  assert.equal(g.diagnostics.length, 1);
+});
+
+test("a late result after a failed Stop timeout is logged without changing the outcome", async t => {
+  const g = gateway(t);
+  const failed = assert.rejects(g.usb.sendStop(4), /timeout/);
+  await g.advance(3000);
+  await failed;
+  g.receive(commandResult([4], [], 0));
+  assert.match(g.diagnostics[0], /timeout failed.*feedback=none/);
+  assert.match(g.diagnostics[1], /unmatched.*command=0 success=0x10/);
+  assert.deepEqual(g.commands, [[4, 0]]);
+});
+
+test("motor diagnostics are bounded independently of gateway faults and omit raw payloads", async t => {
+  const g = gateway(t);
+  const move = assert.rejects(g.usb.sendMovePosition(4, 40), /command 7 failed/);
+  await g.advance(100);
+  const frame = commandResult([6], [4], 7).replace("</array>", "<string>Private room name</string></array>");
+  for (let i = 0; i < 50; i++) g.receive(frame);
+  await move;
+  assert.match(g.diagnostics[0], /device=4 command=7.*failed.*success=0x40 failure=0x10/);
+  assert.equal(g.diagnostics.length, 5);
+  assert.match(g.diagnostics.at(-1), /suppressed/);
+  assert.equal(g.diagnostics.filter(line => line.includes("USB trace")).length, 1);
+  g.receive("<methodResponse><fault><array><string>Syntax error!</string><int>8</int></array></fault></methodResponse>");
+  assert.match(g.errors[0], /code=8.*USB trace/);
+  await g.advance(30000);
+  g.receive(frame);
+  assert.match(g.diagnostics[5], /unmatched.*USB trace/);
+  for (const line of [...g.diagnostics, ...g.errors]) {
+    assert.ok(line.length < 2048);
+    assert.doesNotMatch(line, /Private|<method|\n/);
+  }
+});
+
+test("a queued Stop survives a short USB reset without replaying moves", async t => {
+  const g = gateway(t);
+  const active = assert.rejects(g.usb.sendMovePosition(4, 80), /closed/);
+  await g.advance(300);
+  const queued = assert.rejects(g.usb.sendMovePosition(5, 40), /closed/);
+  const stop = g.usb.sendStop(4).catch(error => error);
+  g.port.isOpen = false;
+  g.port.emit("close");
+  await g.advance(1000);
+  g.receive(commandResult([4], [], 0));
+  await g.advance(4000);
+  await Promise.all([active, queued]);
+  assert.deepEqual(g.commands, [[4, 7], [4, 0]]);
+  assert.equal(await stop, undefined);
+});
+
+test("a USB reset just before the write preserves the unsent Stop", async t => {
+  const g = gateway(t);
+  await g.usb.requestUpdate(4);
+  await g.advance(500);
+  const stop = g.usb.sendStop(4).catch(error => error);
+  g.port.isOpen = false;
+  g.port.emit("close");
+  await g.advance(500);
+  g.receive(commandResult([4], [], 0));
+  await g.advance(3000);
+  assert.deepEqual(g.commands, [[4, 0]]);
+  assert.equal(await stop, undefined);
+});
+
+test("shutdown cancels a queued Stop retained through a USB reset", async t => {
+  const g = gateway(t);
+  await g.usb.requestUpdate(4);
+  const stop = assert.rejects(g.usb.sendStop(4), /shut down/);
+  g.port.isOpen = false;
+  g.port.emit("close");
+  g.usb.shutdown();
+  await g.advance(500);
+  await stop;
+  assert.deepEqual(g.commands, []);
 });
 
 for (const [status, description] of [[2, "still moving"], [0, "unknown"]]) {

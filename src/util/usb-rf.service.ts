@@ -13,15 +13,18 @@ const COMMEO_TIMEOUT = 10000;
 const COMMEO_COMMAND_DELAY = 500;
 const TRACE_ENTRIES = 12;
 const TRACE_INTERVAL_MS = 30000;
-const FAULT_REPORTS_PER_INTERVAL = 5;
+const REPORTS_PER_INTERVAL = 5;
 const STOP = 0;
 const DRIVE_POS_1 = 3;
 const DRIVE_POS_2 = 5;
 const DRIVE_POS = 7;
 const COMMAND_TYPE = 1;
 const RESULT_TIMEOUT_MS = 3000;
+// Allow a read from the previous result window to answer during the current one.
+const READ_FAULT_WINDOW_MS = 2 * RESULT_TIMEOUT_MS;
 const QUEUE_STALL_MS = 5000;
 const REFRESH_DELAYS_MS = [1000, 2000, 4000, 8000, 16000];
+const START_CHECKS = 3;
 // Only extend a trip still in motion, covering the 90 s ventilation window.
 const TRAVEL_DELAYS_MS = [15000, 20000, 25000];
 const RECOVERY_DELAY_MS = 30000;
@@ -46,10 +49,35 @@ interface Queued extends Request {
 interface Pending {
   device: number;
   command: number;
+  queuedAt: number;
+  sentAt: number;
   acknowledged: boolean;
   possibleSuccess: boolean;
+  possibleFault?: "fault" | "rejection";
+  repeatedStop: boolean;
+  stopResultsComplete?: boolean;
+  stopFailure?: Error;
+  stopFeedback?: "stopped" | "unchanged" | "unconfirmed";
+  stopSource?: "event" | "poll";
   interrupted?: boolean;
   finish: (error?: Error) => void;
+}
+
+function confirmsStop(pending: Pending): boolean {
+  if (pending.possibleFault) {
+    // A delayed command rejection can belong to the superseded press. A bare
+    // XML fault has no method ID and needs an unambiguous motor result.
+    return pending.possibleFault === "rejection" && pending.repeatedStop && pending.acknowledged &&
+      pending.possibleSuccess && !pending.stopFailure && pending.stopFeedback === "stopped";
+  }
+  if (pending.stopFailure) {
+    // A cached poll can't overrule a failure.
+    return pending.acknowledged && pending.stopFeedback === "stopped";
+  }
+  if (pending.stopFeedback !== undefined) {
+    return pending.stopFeedback !== "unconfirmed";
+  }
+  return pending.repeatedStop && pending.acknowledged && pending.possibleSuccess;
 }
 
 interface Refresh {
@@ -59,6 +87,7 @@ interface Refresh {
   previous?: number;
   afterStop?: boolean;
   moving?: boolean;
+  faulted?: boolean;
   recovering?: boolean;
   progress?: boolean;
   attempts: number;
@@ -66,6 +95,9 @@ interface Refresh {
 }
 
 function nextRefreshDelay(refresh: Refresh): number | undefined {
+  if (refresh.faulted && !refresh.moving && refresh.attempts >= START_CHECKS) {
+    return;
+  }
   if (refresh.recovering) {
     return RECOVERY_DELAY_MS;
   }
@@ -232,14 +264,16 @@ export class USBRfService {
   private readonly pending = new Set<Pending>();
   private readonly missingResults = new Map<string, number>();
   private lateResponseUntil = 0;
-  private rejection?: Set<Pending>;
   private readonly lastStop = new Map<number, LastStop>();
   private readonly refreshes = new Map<number, Refresh>();
-  private readonly reads = new Map<number, {owner?: Refresh; overlap: boolean; sentAt: number}>();
+  private readonly reads = new Map<number, {owner?: Refresh; overlap: boolean}>();
+  private readonly readTimes = new Map<number, number[]>();
   private rejectCommand: ((error: Error) => void) | undefined;
   private readonly trace: string[] = [];
-  private nextTraceAt = 0;
-  private faultReports = 0;
+  private readonly reports = {
+    fault: {nextTraceAt: 0, count: 0},
+    command: {nextTraceAt: 0, count: 0},
+  };
   private stopped = false;
   private outageReported = false;
   private readonly serialPortFactory: (path: string, baudRate: number) => SerialPortLike;
@@ -270,26 +304,44 @@ export class USBRfService {
     this.trace.push(`${performance.now().toFixed(1)}ms ${event.slice(0, 100)}`);
   }
 
-  private reportFault(fault: {array?: {int?: string; string?: string}; string?: string} | string): void {
+  private handleFault(fault: {array?: {int?: string; string?: string}; string?: string} | string): void {
     const fields = typeof fault === "string" ? {string: fault} : fault.array ?? fault;
     const rawCode = typeof fault === "string" ? undefined : fault.array?.int;
     const code = typeof rawCode === "string" && /^\d{1,5}$/.test(rawCode) ? rawCode : "?";
     const detail = typeof fields.string === "string" ? fields.string.slice(0, 80).replace(/[^ -~]/g, " ") : "";
+    const now = Date.now();
+    const readAge = Math.min(...[...this.readTimes.values()].map(times => now - times[times.length - 1]));
+    this.handleRejection("fault", readAge < READ_FAULT_WINDOW_MS || now < this.lateResponseUntil);
     this.record(`fault code=${code}`);
+    const age = this.readTimes.size ? `${readAge}ms` : "none";
+    this.reportDiagnostic("fault", `Selve gateway fault code=${code} ${detail} readAge=${age}`);
+  }
+
+  private reportDiagnostic(kind: "fault" | "command", message: string): void {
+    // A burst of motor results must not suppress a gateway fault.
+    const reports = this.reports[kind];
     const now = Date.now();
     let history = "";
-    if (now >= this.nextTraceAt) {
-      this.faultReports = 0;
-      this.nextTraceAt = now + TRACE_INTERVAL_MS;
+    if (now >= reports.nextTraceAt) {
+      reports.count = 0;
+      reports.nextTraceAt = now + TRACE_INTERVAL_MS;
       history = ` USB trace [${this.trace.join(" | ")}]`;
     }
-    if (this.faultReports >= FAULT_REPORTS_PER_INTERVAL) {
+    if (reports.count >= REPORTS_PER_INTERVAL) {
       return;
     }
-    if (++this.faultReports === FAULT_REPORTS_PER_INTERVAL) {
-      history = " Further fault diagnostics suppressed for the rest of this interval";
+    if (++reports.count === REPORTS_PER_INTERVAL) {
+      history = ` Further ${kind} diagnostics suppressed for the rest of this interval`;
     }
-    this.log.error(`Selve gateway fault code=${code} ${detail}${history}`);
+    this.log[kind === "fault" ? "error" : "info"](message + history);
+  }
+
+  private reportCommand(pending: Pending, outcome: string): void {
+    const {device, command, sentAt, queuedAt, stopFeedback, stopSource} = pending;
+    const feedback = stopSource ? `${stopSource}:${stopFeedback}` : "none";
+    this.reportDiagnostic("command", `Selve device=${device} command=${command} ${outcome}` +
+      ` sent=${sentAt.toFixed(1)}ms queued=${Math.round(sentAt - queuedAt)}ms elapsed=${Math.round(performance.now() - sentAt)}ms` +
+      (command === STOP ? ` feedback=${feedback} overlap=${pending.repeatedStop} ack=${pending.acknowledged}` : ""));
   }
 
   private handleCommandResult(result?: { int?: unknown; base64?: unknown }): void {
@@ -310,7 +362,9 @@ export class USBRfService {
       this.log.warn("Cannot identify motors in Selve command result");
       return;
     }
-    this.record(`result command=${command} success=0x${success.toString(16)} failure=0x${failure.toString(16)}`);
+    const masksText = `success=0x${success.toString(16)} failure=0x${failure.toString(16)}`;
+    this.record(`result command=${command} ${masksText}`);
+    let unmatched = 0n;
     for (let device = 0; device < 64; device++) {
       const bit = 1n << BigInt(device);
       if (!((success | failure) & bit)) {
@@ -325,43 +379,60 @@ export class USBRfService {
       }
       const pending = [...this.pending].find(p => p.device === device && p.command === command);
       if (!pending) {
+        unmatched |= bit;
         continue;
       }
-      if (!late) {
-        this.rejection?.delete(pending);
-      }
+      if (pending.repeatedStop && !late) pending.stopResultsComplete = true;
       if (failure & bit) {
-        pending.finish(new Error(`Selve command ${command} failed for device ${device}`));
-      } else if (late) {
-        // No sequence number. Wait for the other results or fresh progress.
+        const error = new Error(`Selve command ${command} failed for device ${device}`);
+        // Stop replies have no sequence number. Mixed results need motor feedback in either order.
+        if (pending.repeatedStop && (late || pending.possibleSuccess)) {
+          pending.stopFailure = error;
+          this.reportCommand(pending, `ambiguous failure ${masksText}`);
+        } else {
+          pending.finish(error);
+          this.reportCommand(pending, `failed ${masksText}`);
+        }
+      } else if (late || pending.stopFailure) {
         pending.possibleSuccess = true;
       } else {
         pending.finish();
+        if (pending.possibleFault) {
+          this.reportCommand(pending, `success after fault ${masksText}`);
+        } else if (command === STOP && performance.now() - pending.queuedAt >= RESULT_TIMEOUT_MS) {
+          this.reportCommand(pending, `slow success ${masksText}`);
+        }
       }
     }
-    this.resolveRejection();
-  }
-
-  private resolveRejection(): void {
-    // A motor-specific result rules that motor out of an anonymous rejection.
-    if (this.rejection?.size === 1) {
-      const [pending] = this.rejection;
-      pending.finish(new Error(`Selve gateway rejected command for device ${pending.device}`));
+    if (unmatched) {
+      this.reportDiagnostic("command", `Selve unmatched=0x${unmatched.toString(16)} command=${command} ${masksText}`);
     }
   }
 
   private handleResponse(accepted: boolean): void {
-    // An unanswered write may still own this anonymous response.
-    if (Date.now() < this.lateResponseUntil) {
-      this.lateResponseUntil = 0;
-      return;
+    const late = Date.now() < this.lateResponseUntil;
+    this.lateResponseUntil = 0;
+    if (!accepted) {
+      this.handleRejection("rejection", late);
+    } else if (!late) {
+      const candidates = [...this.pending].filter(p => !p.acknowledged);
+      if (candidates.length === 1) candidates[0].acknowledged = true;
     }
-    const unacknowledged = [...this.pending].filter(p => !p.acknowledged);
-    if (unacknowledged.length === 1 && accepted) {
-      unacknowledged[0].acknowledged = true;
-    } else if (!accepted) {
-      this.rejection = new Set(unacknowledged);
-      this.resolveRejection();
+  }
+
+  private handleRejection(kind: "fault" | "rejection", late: boolean): void {
+    // Neither response identifies a motor. An older ACK can also arrive first.
+    // Keep ambiguity on each candidate until its own result or deadline.
+    const ambiguous = late || this.pending.size > 1;
+    for (const pending of this.pending) {
+      if (pending.acknowledged && pending.command !== STOP) continue;
+      if (pending.command === STOP && kind === "fault") {
+        pending.possibleFault = "fault";
+      } else if (ambiguous || pending.acknowledged) {
+        pending.possibleFault ??= kind;
+      } else {
+        pending.finish(new Error(`Selve gateway rejected command for device ${pending.device}`));
+      }
     }
   }
 
@@ -379,6 +450,10 @@ export class USBRfService {
       if (delay === undefined) {
         // The last reply can still report first motion and extend the trip.
         if (nextRefreshDelay(refresh) === undefined) {
+          if (refresh.faulted && !refresh.moving) {
+            this.cancelRefresh(device);
+            return;
+          }
           refresh.recovering = true;
           this.eventEmitter.emit("unavailable", device);
         }
@@ -405,6 +480,10 @@ export class USBRfService {
     const near = (raw?: number) => raw !== undefined && Math.abs(reading.position - raw) <= STOP_TOLERANCE;
     const fault = state.ObstructionDetected;
     if (poll) {
+      // A single reply consumes one read. Keep the newest possible fault source.
+      const times = this.readTimes.get(device);
+      times?.shift();
+      if (!times?.length) this.readTimes.delete(device);
       const read = this.reads.get(device);
       this.reads.delete(device);
       // Without a request ID either reply could be the old one. Let the next
@@ -417,17 +496,30 @@ export class USBRfService {
       if (refresh.recovering && !stopped && !fault) {
         return false;
       }
+      if (fault && refresh.command !== STOP && !refresh.recovering) {
+        refresh.faulted = true;
+      }
       if (stopped) {
         const preset = refresh.command === DRIVE_POS_1 || refresh.command === DRIVE_POS_2;
         const cached = refresh.command !== STOP &&
           ((near(refresh.start) && (poll || !refresh.moving)) || (poll && preset && refresh.start === undefined));
         const displaced = near(refresh.previous) || (refresh.afterStop && !poll && !refresh.moving);
-        if (!fault && refresh.attempts < 3 && !near(refresh.destination) && (cached || displaced)) {
-          return false;
+        if (!fault && refresh.attempts < START_CHECKS && !near(refresh.destination)) {
+          // A clear event can precede motion. Publish it without ending verification.
+          if (refresh.faulted && !refresh.moving && near(last?.position)) {
+            return !poll;
+          }
+          if (cached || displaced) {
+            return false;
+          }
         }
-        refresh.progress = !fault && (refresh.command === STOP ||
-          (near(refresh.destination) && (!refresh.moving || refresh.progress)));
-        this.cancelRefresh(device);
+        refresh.progress = !fault && near(refresh.destination) && (!refresh.moving || refresh.progress);
+        // A fault can report stopped just before the motor starts. Keep the existing reads alive.
+        if (fault && refresh.faulted) {
+          refresh.moving = false;
+        } else {
+          this.cancelRefresh(device);
+        }
       } else if (reading.status === CommeoStatusState.MOVING_UP || reading.status === CommeoStatusState.MOVING_DOWN) {
         refresh.moving = true;
         if (refresh.command === DRIVE_POS_1 || refresh.command === DRIVE_POS_2) {
@@ -464,6 +556,14 @@ export class USBRfService {
     } else {
       this.lastStop.delete(device);
     }
+    // Keep checking until the result deadline, even after a stopped event ended polling.
+    for (const pending of this.pending) {
+      if (pending.device === device && pending.command === STOP) {
+        pending.stopSource = poll ? "poll" : "event";
+        pending.stopFeedback = !stopped || fault ? "unconfirmed" :
+          poll && near(last?.position) ? "unchanged" : "stopped";
+      }
+    }
     return true;
   }
 
@@ -486,11 +586,7 @@ export class USBRfService {
         }
         const message = parser.parse(input);
         if (message.methodResponse?.fault) {
-          // A lost status reply must not shield unrelated commands from faults forever.
-          if (![...this.reads.values()].some(read => Date.now() - read.sentAt < RESULT_TIMEOUT_MS)) {
-            this.handleResponse(false);
-          }
-          this.reportFault(message.methodResponse.fault);
+          this.handleFault(message.methodResponse.fault);
           continue;
         }
         const response = message.methodResponse?.array;
@@ -513,6 +609,9 @@ export class USBRfService {
           }
           if (!this.acceptReading(parsed, !!response)) {
             continue;
+          }
+          if (parsed.state.ObstructionDetected) {
+            this.reportDiagnostic("command", `Selve device=${parsed.device} status=${parsed.reading.status} flags=${parsed.reading.flags}`);
           }
           const calibration = this.ventilation.get(Number(parsed.device));
           if (calibration) {
@@ -642,6 +741,10 @@ export class USBRfService {
 
   private cancelRequests(error: Error): void {
     for (const queued of this.queue.splice(0)) {
+      if (!this.stopped && queued.command === STOP) {
+        this.queue.push(queued);
+        continue;
+      }
       clearTimeout(queued.expiry);
       queued.reject(error);
     }
@@ -655,6 +758,7 @@ export class USBRfService {
     this.missingResults.clear();
     this.lateResponseUntil = 0;
     this.reads.clear();
+    this.readTimes.clear();
   }
 
   private expireOnStall(move: Queued): void {
@@ -708,9 +812,10 @@ export class USBRfService {
     if (!pending.acknowledged) {
       this.lateResponseUntil = Date.now() + RESULT_TIMEOUT_MS;
     }
+    // Stopped feedback confirms motion but consumes no outstanding RF replies.
+    if (pending.stopResultsComplete) return;
     const key = `${pending.device}/${pending.command}`;
-    // Count overlapping writes, but don't carry a backlog of lost replies across timeouts.
-    if (superseded) {
+    if (superseded || pending.repeatedStop) {
       this.missingResults.set(key, (this.missingResults.get(key) ?? 0) + 1);
     } else if (pending.possibleSuccess) {
       this.missingResults.delete(key);
@@ -719,8 +824,8 @@ export class USBRfService {
     }
   }
 
-  private interruptPending(device: number, command: number): boolean {
-    let repeatedStop = false;
+  private interruptPending(device: number, command: number): Pending | undefined {
+    let previousStop: Pending | undefined;
     // Stop has its own mask. Keep listening for the move until another
     // command with the same mask makes the two results indistinguishable.
     for (const previous of this.pending) {
@@ -728,23 +833,23 @@ export class USBRfService {
         continue;
       }
       if (previous.command === command) {
-        repeatedStop = command === STOP;
+        if (command === STOP) previousStop = previous;
         this.rememberMissing(previous, true);
-        previous.finish(repeatedStop
+        previous.finish(previousStop
           ? new SupersededCommandError(`Superseded Stop for device ${device}`)
           : new Error("Selve move interrupted by Stop"));
       } else if (command === STOP) {
         previous.interrupted = true;
       }
     }
-    return repeatedStop;
+    return previousStop;
   }
 
   private beginCommand(request: Queued, command: number): Promise<void> {
     const {device, target} = request;
     const calibration = this.ventilation.get(device);
     this.lastCommandAt = Date.now();
-    const repeatedStop = this.interruptPending(device, command);
+    const previousStop = this.interruptPending(device, command);
     const prior = this.refreshes.get(device);
     this.cancelRefresh(device);
     const refresh: Refresh = {
@@ -762,13 +867,12 @@ export class USBRfService {
     }
     return new Promise((resolve, reject) => {
       const pending: Pending = {
-        device, command, acknowledged: false, possibleSuccess: false,
+        device, command, repeatedStop: !!previousStop, possibleFault: previousStop?.possibleFault,
+        acknowledged: false, possibleSuccess: false,
+        queuedAt: request.queuedAt, sentAt: performance.now(),
         finish: error => {
           clearTimeout(timeout);
           this.pending.delete(pending);
-          if (this.rejection?.has(pending)) {
-            this.rejection = undefined;
-          }
           if (error) {
             // A failed replacement leaves its predecessor free to finish.
             refresh.previous = undefined;
@@ -792,18 +896,21 @@ export class USBRfService {
         },
       };
       const timeout = setTimeout(() => {
-        this.rememberMissing(pending);
         // Give explicit failures the full result window before trusting motion.
-        // Overlapping Stops share the same intent. One RF success suffices
-        // if the replacement was acknowledged and no reading contradicts it.
-        const sharedStop = repeatedStop && pending.acknowledged && !refresh.moving && refresh.progress === undefined;
-        const confirmedRetry = pending.possibleSuccess && (refresh.progress || sharedStop);
         const matchingMove = command === DRIVE_POS && refresh.moving && refresh.progress && !pending.interrupted;
-        if (confirmedRetry || matchingMove) {
+        const confirmed = command === STOP ? confirmsStop(pending) :
+          !pending.possibleFault && !refresh.faulted && (matchingMove || (pending.possibleSuccess && refresh.progress));
+        this.rememberMissing(pending);
+        if (confirmed) {
           pending.finish();
-          return;
+        } else {
+          const reason = pending.possibleFault ? "gateway rejected a request, no confirmed result" : "gateway result timeout";
+          pending.finish(pending.stopFailure ?? new Error(`Selve ${reason} for device ${device}`));
         }
-        pending.finish(new Error(`Selve gateway result timeout for device ${device}`));
+        if (command === STOP) {
+          this.reportCommand(pending, `timeout ${confirmed ? "recovered" : "failed"}` +
+            ` possibleSuccess=${pending.possibleSuccess} failureSeen=${!!pending.stopFailure} possibleFault=${!!pending.possibleFault}`);
+        }
       }, RESULT_TIMEOUT_MS);
       this.pending.add(pending);
     });
@@ -821,6 +928,7 @@ export class USBRfService {
     }
     this.running = true;
     while (this.nextIndex() >= 0) {
+      const opening = !this.connection || this.connection.invalid;
       let request: Queued | undefined;
       let result: Promise<void> | undefined;
       try {
@@ -846,7 +954,10 @@ export class USBRfService {
             }
             const current = this.refreshes.get(device);
             const prior = this.reads.get(device);
-            this.reads.set(device, {owner: current, overlap: !!prior && prior.owner !== current, sentAt: Date.now()});
+            this.reads.set(device, {owner: current, overlap: !!prior && prior.owner !== current});
+            const now = Date.now();
+            const recent = this.readTimes.get(device)?.filter(time => now - time < READ_FAULT_WINDOW_MS) ?? [];
+            this.readTimes.set(device, [...recent, now]);
           }
           const xml = request.xml();
           const method = command === undefined ? "getValues" : "command.device";
@@ -861,7 +972,8 @@ export class USBRfService {
           request?.resolve();
         }
       } catch (error) {
-        const failed = request ?? this.queue.shift();
+        // A reset before selection leaves an unsent Stop in the queue. A failed reopen must reject it.
+        const failed = request ?? (opening ? this.queue.shift() : undefined);
         clearTimeout(failed?.expiry);
         failed?.reject(error instanceof Error ? error : new Error(String(error)));
       }
