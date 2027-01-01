@@ -7,22 +7,25 @@ import {
 } from "homebridge";
 import { CommeoState, HomebridgeStatusState } from "./data/commeo-state.js";
 import { SelveAcessoryConfig } from "./data/selve-accessory-config.js";
-import { USBRfService } from "./util/usb-rf.service.js";
+import { SupersededCommandError, USBRfService } from "./util/usb-rf.service.js";
+
+function ignoreSuperseded(error: unknown): void {
+  if (!(error instanceof SupersededCommandError)) {
+    throw error;
+  }
+}
 
 export class SelveShutter {
   private readonly log: Logging;
   name: string;
 
   private readonly usbService: USBRfService;
-  private readonly informationService: Service;
   private readonly shutterService: Service;
-  private readonly intermediate1SwitchService: Service;
-  private readonly intermediate2SwitchService: Service;
-  private readonly stopSwitchService: Service;
   private readonly device: number;
   private state: CommeoState;
-  private services: Array<Service>;
+  private readonly services: Service[];
   private targetPosition = 100;
+  private confirmedTarget = 100;
   private stateKnown = false;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private retryDelayMs = 1000;
@@ -40,7 +43,7 @@ export class SelveShutter {
 
     this.shutterService = accessory.getService(hap.Service.WindowCovering)
       ?? accessory.addService(new hap.Service.WindowCovering(this.name));
-    this.informationService = accessory.getService(hap.Service.AccessoryInformation)!;
+    const information = accessory.getService(hap.Service.AccessoryInformation)!;
 
     const button = (subtype: string, suffix: string, customName?: string): Service => {
       const { Name, ConfiguredName } = hap.Characteristic;
@@ -67,20 +70,29 @@ export class SelveShutter {
       }
       return service;
     };
-    this.intermediate1SwitchService = button("1", "Position 1", config.intermediate1Name);
-    this.intermediate2SwitchService = button("2", "Position 2", config.intermediate2Name);
-    this.stopSwitchService = button("3", "Stop", config.stopName);
-
     const requireState = () => {
       if (!this.stateKnown) {
         throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
       }
     };
-    this.usbService.eventEmitter.on("unavailable", () => {
+    this.usbService.eventEmitter.on("unavailable", (device?: number) => {
+      if (device !== undefined && device !== this.device) {
+        return;
+      }
       this.stateKnown = false;
       this.shutterService.updateCharacteristic(hap.Characteristic.CurrentPosition,
         new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE));
-      this.scheduleUpdate();
+      // The USB service already owns the slow status checks for a single motor.
+      if (device === undefined) {
+        this.scheduleUpdate();
+      }
+    });
+    this.usbService.eventEmitter.on("stop", (device: number) => {
+      if (device === this.device) {
+        this.targetRevision++;
+        this.confirmedTarget = this.targetPosition = this.state.CurrentPosition;
+        this.shutterService.getCharacteristic(hap.Characteristic.TargetPosition).updateValue(this.targetPosition);
+      }
     });
     this.usbService.eventEmitter.once("shutdown", () => {
       this.stopped = true;
@@ -91,19 +103,31 @@ export class SelveShutter {
       .getCharacteristic(hap.Characteristic.CurrentPosition)
       .onGet(() => { requireState(); return this.state.CurrentPosition; });
 
-    this.shutterService
-      .getCharacteristic(hap.Characteristic.TargetPosition)
+    const target = this.shutterService.getCharacteristic(hap.Characteristic.TargetPosition);
+    const syncTarget = () => {
+      // HAP caches successful writes even while onGet reports No Response.
+      if (!this.stopped && target.value !== this.targetPosition) {
+        target.updateValue(this.targetPosition);
+      }
+    };
+    target
       .onGet(() => { requireState(); return this.targetPosition; })
       .onSet(async (newPosition: CharacteristicValue) => {
         this.log.info(`[${this.name}] Set new target position to ${newPosition}`);
-        const previousTarget = this.targetPosition;
         const revision = ++this.targetRevision;
         this.targetPosition = Number(newPosition);
         try {
-          await this.usbService.sendMovePosition(this.device, this.targetPosition);
+          await this.usbService.sendMovePosition(this.device, this.targetPosition).catch(ignoreSuperseded);
+          if (revision === this.targetRevision) {
+            this.confirmedTarget = this.targetPosition;
+          } else {
+            // HAP caches even a superseded write after onSet returns.
+            setImmediate(syncTarget);
+          }
         } catch (error) {
           if (this.targetRevision === revision) {
-            this.targetPosition = previousTarget;
+            this.targetPosition = this.confirmedTarget;
+            syncTarget();
           }
           this.log.warn(`[${this.name}] Move failed:`, String(error));
           throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
@@ -118,67 +142,39 @@ export class SelveShutter {
       .getCharacteristic(hap.Characteristic.ObstructionDetected)
       .onGet(() => { requireState(); return this.state.ObstructionDetected; });
 
-    this.intermediate1SwitchService
-      .getCharacteristic(hap.Characteristic.On)
-      .onGet(() => false)
-      .onSet(async (value: CharacteristicValue) => {
+    const bindButton = (service: Service, action: string, send: () => Promise<void>) => {
+      const on = service.getCharacteristic(hap.Characteristic.On);
+      on.onGet(() => false).onSet(async value => {
         if (!value) {
           return;
         }
-        this.log.info(`[${this.name}] Set to move to intermediate position 1`);
+        this.log.info(`[${this.name}] Set to ${action}`);
         try {
-          await this.usbService.sendMoveIntermediatePosition(this.device, 1);
+          await send().catch(ignoreSuperseded);
         } catch (error) {
           this.log.warn(`[${this.name}] Button command failed:`, String(error));
           throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
         } finally {
-          setTimeout(() => {
-            this.intermediate1SwitchService.getCharacteristic(hap.Characteristic.On).updateValue(false);
-          }, 500);
+          setTimeout(() => on.updateValue(false), 500);
         }
       });
+      this.services.push(service);
+    };
 
-    this.intermediate2SwitchService
-      .getCharacteristic(hap.Characteristic.On)
-      .onGet(() => false)
-      .onSet(async (value: CharacteristicValue) => {
-        if (!value) {
-          return;
-        }
-        this.log.info(`[${this.name}] Set to move to intermediate position 2`);
-        try {
-          await this.usbService.sendMoveIntermediatePosition(this.device, 2);
-        } catch (error) {
-          this.log.warn(`[${this.name}] Button command failed:`, String(error));
-          throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-        } finally {
-          setTimeout(() => {
-            this.intermediate2SwitchService.getCharacteristic(hap.Characteristic.On).updateValue(false);
-          }, 500);
-        }
-      });
+    this.services = [information, this.shutterService];
+    if (config.showIntermediate1) {
+      bindButton(button("1", "Position 1", config.intermediate1Name), "move to intermediate position 1",
+        () => usbService.sendMoveIntermediatePosition(this.device, 1));
+    }
+    if (config.showIntermediate2) {
+      bindButton(button("2", "Position 2", config.intermediate2Name), "move to intermediate position 2",
+        () => usbService.sendMoveIntermediatePosition(this.device, 2));
+    }
+    if (config.showStop) {
+      bindButton(button("3", "Stop", config.stopName), "stop", () => usbService.sendStop(this.device));
+    }
 
-    this.stopSwitchService
-      .getCharacteristic(hap.Characteristic.On)
-      .onGet(() => false)
-      .onSet(async (value: CharacteristicValue) => {
-        if (!value) {
-          return;
-        }
-        this.log.info(`[${this.name}] Set to stop`);
-        try {
-          await this.usbService.sendStop(this.device);
-        } catch (error) {
-          this.log.warn(`[${this.name}] Button command failed:`, String(error));
-          throw new hap.HapStatusError(hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-        } finally {
-          setTimeout(() => {
-            this.stopSwitchService.getCharacteristic(hap.Characteristic.On).updateValue(false);
-          }, 500);
-        }
-      });
-
-    this.informationService
+    information
       .setCharacteristic(hap.Characteristic.Manufacturer, "Selve")
       .setCharacteristic(hap.Characteristic.Model, "Selve")
       .setCharacteristic(hap.Characteristic.SerialNumber, this.name);
@@ -196,13 +192,14 @@ export class SelveShutter {
         .getCharacteristic(hap.Characteristic.ObstructionDetected)
         .updateValue(this.state.ObstructionDetected);
 
+      const sliderQueued = this.usbService.hasQueuedSlider(this.device);
       const wasMovedFromExternal =
         (this.state.PositionState === HomebridgeStatusState.INCREASING &&
           this.targetPosition <= this.state.CurrentPosition) ||
         (this.state.PositionState === HomebridgeStatusState.DECREASING &&
           this.targetPosition >= this.state.CurrentPosition);
 
-      if (wasMovedFromExternal) {
+      if (wasMovedFromExternal && !sliderQueued) {
         // Offset the current position so Home shows movement triggered by another remote.
         if (this.state.PositionState === HomebridgeStatusState.INCREASING) {
           this.shutterService
@@ -222,6 +219,10 @@ export class SelveShutter {
           .updateValue(this.state.CurrentPosition);
       }
       if (this.state.PositionState === HomebridgeStatusState.STOPPED) {
+        this.confirmedTarget = this.state.CurrentPosition;
+        if (sliderQueued) {
+          return;
+        }
         this.targetRevision++;
         this.targetPosition = this.state.CurrentPosition;
         this.shutterService
@@ -231,14 +232,6 @@ export class SelveShutter {
     });
 
     void this.requestUpdate();
-
-    this.services = [
-      this.informationService,
-      this.shutterService,
-      config.showIntermediate1 ? this.intermediate1SwitchService : null,
-      config.showIntermediate2 ? this.intermediate2SwitchService : null,
-      config.showStop ? this.stopSwitchService : null,
-    ].filter((s) => !!s) as Array<Service>;
 
     for (const service of [...accessory.services]) {
       if (!this.services.includes(service)) {

@@ -1,10 +1,15 @@
-#### 4.1.1 (2026-12-29)
+#### 4.1.1 (2027-01-01)
 
-* Log one warning per USB outage instead of one per shutter. The next warning appears only after the gateway has delivered valid shutter data again. Failed moves are still reported per shutter.
+* Confirm every move and Stop with the motor's own radio result. If a motor doesn't confirm within three seconds and its reported movement doesn't either, Home shows a failure instead of assuming success. Moves are never sent again automatically.
+* Send Stop ahead of waiting moves. It cancels waiting moves for the same shutter and survives a short USB reset.
+* Keep Home in sync when position updates get lost. The plugin checks the position after each command. A shutter that can't be confirmed shows "No Response" and is checked every 30 seconds until it reports its position again.
+* Fix obstruction detection. Real obstructions could be missed, and a lost sensor could be shown as one.
+* Log one warning per USB outage instead of one per shutter. The next warning appears only after the gateway has delivered valid shutter data again.
+* Add a short USB trace to gateway fault logs, and log failed commands and slow Stops. See [USB diagnostics](README.md#usb-diagnostics).
 * Update fast-xml-parser to 5.12.2.
 * No configuration changes are needed.
 
-Thanks to @cojoj (#50).
+Thanks to @cojoj (#50, #53, #55, #56).
 
 #### 4.1.0 (2026-12-24)
 

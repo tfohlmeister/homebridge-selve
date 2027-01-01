@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { test } from "node:test";
 import { setTimeout } from "node:timers";
 import {
@@ -15,7 +15,7 @@ import {
 } from "../dist/util/usb-rf.service.js";
 import { CommeoStatusState, HomebridgeStatusState } from "../dist/data/commeo-state.js";
 import { Ventilation } from "../dist/util/ventilation.js";
-import { commandResult } from "./fixtures/command-result.mjs";
+import { commandResult, successfulResultFor } from "./fixtures/command-result.mjs";
 
 const log = {
   debug() {},
@@ -27,6 +27,7 @@ const log = {
 class MockSerialPort extends EventEmitter {
   isOpen = false;
   writes = [];
+  autoResult = true;
 
   constructor({ writeDelayMs = 0, writeNeverCompletes = false } = {}) {
     super();
@@ -49,6 +50,10 @@ class MockSerialPort extends EventEmitter {
 
   write(data, callback) {
     this.writes.push(data);
+    this.emit("written", data);
+    if (this.autoResult && data.includes("selve.GW.command.device")) {
+      this.emit("data", successfulResultFor(data));
+    }
     if (!this.writeNeverCompletes) {
       setTimeout(() => callback(), this.writeDelayMs);
     }
@@ -121,6 +126,18 @@ test("parses getValues response XML into HomeKit state", () => {
   });
 });
 
+test("reads obstruction flags as a bit mask in events and status replies", () => {
+  for (const flags of [0, 1, 2, 4, 16, 32, 34, 36, 112]) {
+    const values = `<int>4</int><int>1</int><int>0</int><int>0</int><int>${flags}</int>`;
+    for (const frame of [
+      `<methodCall><methodName>selve.GW.event.device</methodName><array>${values}</array></methodCall>`,
+      `<methodResponse><array><string>selve.GW.device.getValues</string>${values}</array></methodResponse>`,
+    ]) {
+      assert.equal(parseCommeoStateMessage(frame).state.ObstructionDetected, [1, 2, 4, 34, 36].includes(flags), frame);
+    }
+  }
+});
+
 test("ignores unknown and fault XML without throwing", () => {
   assert.equal(
     parseCommeoStateMessage("<methodCall><methodName>other.method</methodName></methodCall>"),
@@ -139,8 +156,11 @@ test("queues serial writes in command order", async () => {
     commandDelayMs: 0,
   });
 
+  const written = once(port, "written");
+  const move = service.sendMovePosition(4, 100);
+  await written;
   await Promise.all([
-    service.sendMovePosition(4, 100),
+    move,
     service.sendStop(4),
     service.requestUpdate(4),
   ]);
@@ -206,6 +226,26 @@ test("rejects an in-flight write immediately on disconnect", async () => {
   port.emit("close");
   await rejection;
   service.shutdown();
+});
+
+test("disconnect while awaiting a result also cancels queued movement before reconnect", async t => {
+  const port = new MockSerialPort();
+  port.autoResult = false;
+  const replacement = new MockSerialPort();
+  const ports = [port, replacement];
+  const service = mockService(null, {serialPortFactory: () => ports.shift()});
+  t.after(() => service.shutdown());
+  const drained = once(port, "drained");
+  port.drain = callback => { callback(); port.emit("drained"); };
+  const active = assert.rejects(service.sendMovePosition(4, 80), /disconnected/);
+  const queued = assert.rejects(service.sendMovePosition(5, 20), /disconnected/);
+  await drained;
+  port.emit("error", new Error("USB disconnected"));
+  await Promise.all([active, queued]);
+  port.emit("data", commandResult([4], [], 7));
+  await service.requestUpdate(4);
+  assert.deepEqual(port.writes, [createMovePositionCommand(4, 80)]);
+  assert.deepEqual(replacement.writes, [createRequestUpdateCommand(4)]);
 });
 
 test("shutdown cancels active and queued writes and closes the port", async () => {
@@ -437,6 +477,15 @@ function motorEvent(port, status, position, target = 0, flags = 32, device = 4) 
   port.emit("data", `<methodCall><methodName>selve.GW.event.device</methodName><array>${values}</array></methodCall>`);
 }
 
+async function startPreset(service, port, device = 4) {
+  port.autoResult = false;
+  const written = once(port, "written");
+  const move = service.sendMovePosition(device, 10);
+  assert.deepEqual(await written, [createMoveIntermediatePositionCommand(device, 1)]);
+  port.autoResult = true;
+  return {move};
+}
+
 test("learning ignores stale, interrupted, expired and faulted moves and keeps the previous calibration", async t => {
   const port = new MockSerialPort();
   const service = mockService(port);
@@ -457,13 +506,20 @@ test("learning ignores stale, interrupted, expired and faulted moves and keeps t
     () => service.sendStop(4),
     () => service.sendMovePosition(4, 60),
     () => service.sendMoveIntermediatePosition(4, 2),
-    () => port.emit("data", "<methodResponse><fault>Failure</fault></methodResponse>"),
-    () => port.emit("data", "<methodResponse><array><string>selve.GW.command.device</string><int>0</int></array></methodResponse>"),
-    () => port.emit("data", "<methodCall><methodName>selve.GW.command.result</methodName><array><int>3</int><int>1</int><int>0</int></array></methodCall>"),
   ]) {
     await service.sendMovePosition(4, 10);
     motorEvent(port, 3, 40000, 46000);
     await interrupt();
+    motorEvent(port, 1, 46000);
+  }
+  for (const rejection of [
+    "<methodResponse><fault>Failure</fault></methodResponse>",
+    "<methodResponse><array><string>selve.GW.command.device</string><int>0</int></array></methodResponse>",
+  ]) {
+    const {move} = await startPreset(service, port);
+    motorEvent(port, 3, 40000, 46000);
+    port.emit("data", rejection);
+    await assert.rejects(move, /gateway/);
     port.emit("data", commandResult([4]));
     motorEvent(port, 1, 46000);
   }
@@ -477,12 +533,68 @@ test("learning ignores stale, interrupted, expired and faulted moves and keeps t
   assert.equal(positions.at(-1), 10);
 
   await service.sendMoveIntermediatePosition(4, 1);
-  port.emit("data", commandResult([4]));
   motorEvent(port, 2, 50000, 46000);
   motorEvent(port, 1, 46000);
   assert.deepEqual(learned, [46000]);
   assert.equal(positions.at(-1), 10);
 });
+
+for (const [control, start, delay] of [["slider", 57534, 5000], ["button", 57535, 5000], ["slider", 57534, 11000]]) {
+  test(`an idle Position 1 ${control} recall cannot learn a remote move ${delay} ms later`, async t => {
+    const port = new MockSerialPort();
+    const service = mockService(port);
+    t.after(() => service.shutdown());
+    t.mock.timers.enable({apis: ["Date"]});
+    const learned = [], positions = [];
+    service.setVentilation(4, new Ventilation(10, 57534, raw => learned.push(raw)));
+    service.eventEmitter.on("4", state => positions.push(state.CurrentPosition));
+    await service.requestUpdate(4);
+    motorEvent(port, 1, start);
+    if (control === "slider") {
+      await service.sendMovePosition(4, 10);
+    } else {
+      await service.sendMoveIntermediatePosition(4, 1);
+    }
+    assert.equal(port.writes.at(-1), createMoveIntermediatePositionCommand(4, 1));
+    t.mock.timers.tick(delay);
+    motorEvent(port, 2, 51000, 31963);
+    t.mock.timers.tick(6000);
+    motorEvent(port, 1, 31963, 31963);
+    motorEvent(port, 1, 57534);
+    assert.deepEqual(positions.slice(-2), [50, 10]);
+    assert.deepEqual(learned, []);
+  });
+}
+
+for (const order of ["result first", "moving first", "stop first", "away"]) {
+  test(`Position 1 recalibration still works with ${order}`, async t => {
+    const port = new MockSerialPort();
+    const service = mockService(port);
+    t.after(() => service.shutdown());
+    t.mock.timers.enable({apis: ["Date"]});
+    const learned = [];
+    service.setVentilation(4, new Ventilation(10, 57534, raw => learned.push(raw)));
+    await service.requestUpdate(4);
+    motorEvent(port, 1, order === "away" ? 30000 : 57534);
+    const {move} = await startPreset(service, port);
+    if (order === "result first" || order === "away") {
+      port.emit("data", commandResult([4]));
+    }
+    t.mock.timers.tick(order === "away" ? 5000 : 500);
+    motorEvent(port, 3, 57800, 58500);
+    if (order === "moving first") {
+      port.emit("data", commandResult([4]));
+    }
+    t.mock.timers.tick(6000);
+    motorEvent(port, 1, 58500, 58500);
+    if (order === "stop first") {
+      assert.deepEqual(learned, []);
+      port.emit("data", commandResult([4]));
+    }
+    await move;
+    assert.deepEqual(learned, [58500]);
+  });
+}
 
 test("a near stop followed by a settled report learns the confirmed preset once", async t => {
   const port = new MockSerialPort();
@@ -493,7 +605,6 @@ test("a near stop followed by a settled report learns the confirmed preset once"
   service.eventEmitter.on("4", state => positions.push(state.CurrentPosition));
   service.setVentilation(4, new Ventilation(10, undefined, position => learned.push(position)));
   await service.sendMovePosition(4, 10);
-  port.emit("data", commandResult([4]));
   for (const raw of [31087, 41819, 52617]) {
     motorEvent(port, 3, raw, 58195);
   }
@@ -514,7 +625,6 @@ test("Position 1 aligns 11–13% ventilation stops at 10% even after using Posit
     const raw = convertPositionToCommeo(percent);
     service.setVentilation(4, new Ventilation(10, undefined, position => learned.push(position)));
     await service.sendMovePosition(4, 10);
-    port.emit("data", commandResult([4]));
     motorEvent(port, 3, 10000, raw);
     motorEvent(port, 1, raw);
     assert.equal(positions.at(-1), 10);
@@ -560,13 +670,14 @@ test("a stopped motor waits for its own preset result, then refreshes Home witho
   const learned = [], positions = [];
   service.setVentilation(4, new Ventilation(10, 52428, raw => learned.push(raw)));
   service.eventEmitter.on("4", state => positions.push(state.CurrentPosition));
-  await service.sendMovePosition(4, 10);
+  const {move} = await startPreset(service, port);
   motorEvent(port, 3, 30000, 57534);
   motorEvent(port, 1, 57534);
   port.emit("data", commandResult([5]) + commandResult([4], [], 5) + commandResult([4], [], 3, 2));
   assert.deepEqual(learned, []);
   assert.equal(positions.at(-1), 6);
   port.emit("data", commandResult([4]));
+  await move;
   assert.deepEqual(learned, [57534]);
   assert.equal(positions.at(-1), 10);
 });
@@ -583,16 +694,18 @@ test("overlapping movement, a late failure or a missing result cannot replace a 
       await service.sendMovePosition(4, 50);
       motorEvent(port, 2, 43000, 31963);
     }
-    await service.sendMovePosition(4, 10);
+    const {move} = await startPreset(service, port);
     motorEvent(port, 2, 32300, 31963);
     motorEvent(port, 1, 31963, 31963);
     port.emit("data", overlap ? commandResult([4]) : commandResult([], [4]));
+    if (overlap) { await move; } else { await assert.rejects(move, /failed/); }
   }
-  await service.sendMovePosition(4, 10);
+  const {move} = await startPreset(service, port);
   motorEvent(port, 3, 20000, 45000);
   motorEvent(port, 1, 45000);
   t.mock.timers.tick(100000);
   port.emit("data", commandResult([4]));
+  await move;
   assert.deepEqual(learned, []);
   await service.sendMovePosition(4, 50);
   assert.ok(port.writes.at(-1).includes("<int>31963</int>"));
@@ -605,13 +718,12 @@ test("only failed motors lose pending learning across concurrent commands and mi
   const learned = [];
   for (const id of [0, 1, 62, 63]) {
     service.setVentilation(id, new Ventilation(10, undefined, raw => learned.push([id, raw])));
-    await service.sendMovePosition(id, 10);
+    const {move} = await startPreset(service, port, id);
     motorEvent(port, 3, 10000, 57000 + id, 32, id);
+    port.emit("data", commandResult([], [0], 5));
+    port.emit("data", commandResult([0, 63], [1, 62]));
+    if (id === 0 || id === 63) { await move; } else { await assert.rejects(move, /failed/); }
   }
-  port.emit("data", commandResult([0]));
-  port.emit("data", commandResult([], [1]));
-  port.emit("data", commandResult([], [0], 5));
-  port.emit("data", commandResult([63], [62]));
   for (const id of [0, 1, 62, 63]) {
     motorEvent(port, 1, 57000 + id, 0, 32, id);
   }
@@ -625,18 +737,24 @@ test("a new move discards a stopped candidate before a delayed result can confir
   t.after(() => service.shutdown());
   const learned = [];
   service.setVentilation(4, new Ventilation(10, undefined, raw => learned.push(raw)));
-  await service.sendMovePosition(4, 10);
+  const {move} = await startPreset(service, port);
   motorEvent(port, 3, 30000, 57534);
   motorEvent(port, 1, 57534);
-  await service.sendMovePosition(4, 10);
+  port.autoResult = false;
+  const written = once(port, "written");
+  const next = service.sendMovePosition(4, 10);
   port.emit("data", commandResult([4]));
+  await move;
+  await written;
   motorEvent(port, 2, 42000, 31963);
   motorEvent(port, 1, 31963);
+  port.emit("data", commandResult([], [4]));
+  await assert.rejects(next, /failed/);
+  port.autoResult = true;
   assert.deepEqual(learned, []);
 
   await service.sendMovePosition(4, 10);
   motorEvent(port, 3, 33000, 57534);
-  port.emit("data", commandResult([4]));
   motorEvent(port, 1, 57534);
   assert.deepEqual(learned, [57534]);
 });
@@ -648,6 +766,7 @@ test("malformed or conflicting masks cannot authorize a calibration", async t =>
   const learned = [];
   service.setVentilation(4, new Ventilation(10, undefined, raw => learned.push(raw)));
   for (const message of [
+    commandResult([4]).replace(/<base64>.*<\/base64>/, ""),
     commandResult([4], [4]),
     commandResult([4]).replace(/<base64>.*?<\/base64>/, "<base64>EA==</base64>"),
     commandResult([4]).replace("<base64>", "<base64>!"),
@@ -655,10 +774,12 @@ test("malformed or conflicting masks cannot authorize a calibration", async t =>
     commandResult([4]).replace("</array>", "<base64>AAAAAAAAAAA=</base64></array>"),
     commandResult([]),
   ]) {
-    await service.sendMovePosition(4, 10);
+    const {move} = await startPreset(service, port);
     motorEvent(port, 3, 10000, 57534);
     port.emit("data", message);
     motorEvent(port, 1, 57534);
+    port.emit("data", commandResult([], [4]));
+    await assert.rejects(move, /failed/);
   }
   assert.deepEqual(learned, []);
 });
@@ -669,7 +790,6 @@ test("a queued slider move uses the calibration learned before the serial write"
   t.after(() => service.shutdown());
   service.setVentilation(4, new Ventilation(10, undefined, () => {}));
   await service.sendMovePosition(4, 10);
-  port.emit("data", commandResult([4]));
   motorEvent(port, 3, 10000, 57534);
   const move = service.sendMovePosition(4, 50);
   motorEvent(port, 1, 57534);
@@ -729,5 +849,43 @@ test("extreme ventilation settings cannot round distant positions to fully open 
       }
       assert.ok(home >= 1 && home <= 99);
     }
+  }
+});
+
+test("USB fault traces are bounded, rate limited and omit raw payloads", async t => {
+  t.mock.timers.enable({apis: ["Date"]});
+  const port = new MockSerialPort();
+  const errors = [];
+  const service = new USBRfService({...log, error: line => errors.push(line)}, "/dev/mock", {
+    serialPortFactory: () => port, commandDelayMs: 0,
+  });
+  t.after(() => service.shutdown());
+  for (let id = 5; id <= 12; id++) await service.requestUpdate(id);
+  port.emit("data", "<methodResponse><array><string>selve.GW.device.getValues</string><int>12</int><int>1</int><int>0</int><string>Office</string></array></methodResponse>");
+  port.autoResult = false;
+  const written = once(port, "written");
+  const move = service.sendMovePosition(4, 60);
+  await written;
+  port.emit("data", "<methodResponse><array><string>selve.GW.command.device</string><int>1</int></array></methodResponse>");
+  port.emit("data", commandResult([4], [], 7));
+  await move;
+  assert.deepEqual(errors, []);
+  const fault = `<methodResponse><fault><array><string>Syntax error!\n${"x".repeat(5000)}secret</string><int>8</int></array></fault></methodResponse>`;
+  for (let i = 0; i < 50; i++) port.emit("data", fault);
+  assert.match(errors[0], /code=8.*USB trace.*getValues\(12\).*response=12/);
+  assert.match(errors[0], /command.device\(4,7,1,26214\).*140B.*response=1.*result command=7 success=0x10.*drain/);
+  assert.doesNotMatch(errors[0], /getValues\(5\)/);
+  assert.equal(errors.length, 5);
+  assert.match(errors.at(-1), /suppressed/);
+  assert.equal(errors.filter(line => line.includes("USB trace")).length, 1);
+  port.emit("error", new Error("USB disconnected"));
+  await service.requestUpdate(5);
+  t.mock.timers.tick(30000);
+  port.emit("data", fault);
+  assert.match(errors.at(-1), /USB trace.*getValues\(5\)/);
+  assert.doesNotMatch(errors.at(-1), /command.device/);
+  for (const line of errors) {
+    assert.ok(line.length < 2048);
+    assert.doesNotMatch(line, /<method|Office|secret|\n/);
   }
 });

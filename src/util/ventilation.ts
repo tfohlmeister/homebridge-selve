@@ -4,7 +4,7 @@ export const COMMEO_MAX_POSITION = 65535;
 export const VENTILATION_PRESET = 1;
 const START_TIMEOUT_MS = 10000;
 const TRAVEL_TIMEOUT_MS = 90000;
-const STOP_TOLERANCE = Math.floor(COMMEO_MAX_POSITION * 0.002);
+export const STOP_TOLERANCE = Math.floor(COMMEO_MAX_POSITION * 0.002);
 const OPEN_TOLERANCE = Math.floor(COMMEO_MAX_POSITION * 0.001);
 
 export interface MotorReading {
@@ -45,10 +45,18 @@ export class Ventilation {
     this.pending = undefined;
   }
 
-  confirm(): MotorReading | undefined {
-    if (!this.pending || Date.now() > this.pending.until) {
+  confirm(lastStop: number | undefined, firstPollMs: number): MotorReading | undefined {
+    const now = Date.now();
+    if (!this.pending || now > this.pending.until) {
       this.cancel();
       return;
+    }
+    // At the learned stop a recall may produce no events. Allow a reordered
+    // start through the first poll, without claiming a later remote move.
+    if (this.pending.target === undefined && this.position !== undefined && lastStop !== undefined &&
+        Math.abs(lastStop - this.position) <= STOP_TOLERANCE) {
+      this.pending.until = Math.min(this.pending.until, now + firstPollMs);
+      this.movingUntil = this.pending.until;
     }
     this.pending.confirmed = true;
     return this.finish();
