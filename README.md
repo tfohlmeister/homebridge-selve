@@ -120,6 +120,30 @@ button still shows its old label, open the shutter's settings in Home,
 choose **Accessories**, then open the individual button's settings to edit
 its name.
 
+## USB diagnostics
+
+For a failed command or a slow Stop, check the Homebridge log. `queued` measures
+the wait before the USB write and `elapsed` measures time since that write.
+`overlap=true` means an earlier Stop was still awaiting a result when the next
+Stop went out. `timeout recovered` means the plugin could confirm the Stop
+without a definitive result for that press. It does not resend the command.
+
+An anonymous USB fault during Stop requires a matching motor result within
+the original three-second deadline. A stopped position or an acknowledgement
+alone cannot clear it. If several shutters could own a rejection, each needs
+its own confirmation. Home may report a communication failure if replies
+are lost, even when the shutter has stopped.
+
+For other unacknowledged commands, a status read less than six seconds old
+can also explain a gateway fault. `readAge` shows the age of the newest
+potentially unanswered read. Each reply accounts for one read.
+
+An alert during a move is shown immediately. If the shutter reports stopped,
+the plugin keeps the first three scheduled status checks available in case
+motion starts late. Once it moves, normal travel checks resume.
+
+Command diagnostics and gateway faults each log up to five entries per 30 seconds.
+The first entry in each group includes the last 12 USB trace events.
 
 ## Plugin Development
 

@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import initialize from '../dist/index.js';
 import { SelvePlatform } from '../dist/selve-platform.js';
 import { USBRfService } from '../dist/util/usb-rf.service.js';
-import { commandResult } from './fixtures/command-result.mjs';
+import { commandResult, successfulResultFor } from './fixtures/command-result.mjs';
 
 const require = createRequire(import.meta.url);
 const root = dirname(require.resolve('homebridge'));
@@ -16,6 +16,8 @@ const { PlatformAccessory } = await import(pathToFileURL(join(root, 'platformAcc
 const { BridgeService } = await import(pathToFileURL(join(root, 'bridgeService.js')));
 const log = { debug() {}, info() {}, warn() {}, error() {} };
 const config = { platform: 'selve', usbPort: '/dev/mock', shutters: [{name: 'Bedroom', device: 0, showStop: true}] };
+
+const requestUpdate = USBRfService.prototype.requestUpdate;
 
 function setup(t, settings = config, cached = []) {
   const api = new HomebridgeAPI();
@@ -422,7 +424,12 @@ test('only opted-in shutters recall Position 1 at 10% and learn their own calibr
   let receive;
   const writes = [];
   t.mock.method(SerialPort.prototype, 'open', function (done) { receive = this.emit.bind(this, 'data'); done(); });
-  t.mock.method(SerialPort.prototype, 'write', (xml, done) => { writes.push(xml); done(); });
+  let failure;
+  t.mock.method(SerialPort.prototype, 'write', (xml, done) => {
+    writes.push(xml);
+    done();
+    if (xml.includes('command.device')) { receive(failure ?? successfulResultFor(xml)); }
+  });
   t.mock.method(SerialPort.prototype, 'drain', done => done());
   const settings = {...config, shutters: [
     {name: 'Window', device: 0, enableVentilation: true},
@@ -444,7 +451,6 @@ test('only opted-in shutters recall Position 1 at 10% and learn their own calibr
   const positions = [57671, 52428];
   for (const [id, tile] of tiles.slice(0, 2).entries()) {
     assert.ok(writes[id].includes(`<int>${id}</int><int>3</int><int>1</int><int>0</int>`));
-    receive(commandResult([id]));
     event(id, 3, 20000, positions[id]);
     event(id, 1, positions[id]);
     assert.equal(await current(tile).handleGetRequest(), 10);
@@ -458,10 +464,11 @@ test('only opted-in shutters recall Position 1 at 10% and learn their own calibr
   assert.deepEqual(first.calls.updated, tiles.slice(0, 2));
   await target(tiles[0]).handleSetRequest(50);
   event(0, 2, 43000, 32040);
-  await target(tiles[0]).handleSetRequest(10);
+  failure = commandResult([], [0]);
+  await assert.rejects(target(tiles[0]).handleSetRequest(10), e => e === first.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  failure = undefined;
   event(0, 2, 32300, 32040);
   event(0, 1, 32040, 32040);
-  receive(commandResult([], [0]));
   const cached = tiles.map(restore);
   first.api.emit('shutdown');
 
@@ -471,6 +478,7 @@ test('only opted-in shutters recall Position 1 at 10% and learn their own calibr
   for (const [id, tile] of cached.slice(0, 2).entries()) {
     event(id, 1, 0);
     assert.equal(current(tile).value, 100);
+    await requestUpdate.call(next.calls.usb[0], id);
     const ints = [id, 1, positions[id], 0, 32].map(n => `<int>${n}</int>`).join('');
     receive(`<methodResponse><array><string>selve.GW.device.getValues</string>${ints}</array></methodResponse>`);
     assert.equal(await current(tile).handleGetRequest(), 5);
